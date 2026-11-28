@@ -40,7 +40,7 @@ spec:
             - name: INVENTORY_API_URL
               value: "http://inventory-api:8100"
             - name: CORS_ORIGINS
-              value: "http://{{ .Values.domain }}"
+              value: "{{ range $i, $d := splitList " " (include "gyopart.lanDomains" .) }}{{ if $i }},{{ end }}http://{{ $d }}{{ end }}"
           readinessProbe:
             httpGet:
               path: /docs
