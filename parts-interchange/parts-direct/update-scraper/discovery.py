@@ -10,9 +10,9 @@ by the deadline keeps what it found; only a complete pass resets the clock (a `s
 A pass resumes across runs, one model year at a time: each finished year records a row
 "<config>:discovery:<year>", and the next run skips the years recorded since the last complete pass. Until
 2026-12-01 every run restarted at the newest year, so a site whose pass needs more than one run's window
-(Audi: 15-26 min per year, 8 years) re-listed the same years daily, ~1,700 picker requests through
-Cloudflare per run, and never finished or reached its queue. A year cut off part-way is listed again
-from its start.
+(Audi: 14-28 min per year, 8 years) re-listed the same years daily through Cloudflare (2027-2022 and
+part of 2021 on 2026-12-01: 583 vehicles, none new) and never finished or reached its queue. A year cut
+off part-way is listed again from its start.
 
 The picker's AJAX endpoints answer 403 until the session has made one top-level navigation to the
 makes endpoint (found 2026-10-11), so the pass starts there, then returns to the homepage for the CSRF

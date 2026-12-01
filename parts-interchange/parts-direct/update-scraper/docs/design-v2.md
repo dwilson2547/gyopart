@@ -297,7 +297,11 @@ one replica — every concurrent job shares one exit IP).
 - The interstitial can take 15–20 s to clear (Ford); a page still on "Just a moment..." is given up to
   45 s (`CHALLENGE_WAIT_S`) before it counts as unavailable. Mazda's never cleared (§0).
 - A Cloudflare block page stops the run as blocked (65); a challenge that never settles as transient
-  (75).
+  (75). The picker's XHRs too (2026-12-01): a 403 whose body is the block page ("Attention Required!",
+  "Sorry, you have been blocked") raises `Browser403Error` at once and discovery stops the run with 65; a
+  403 challenge body ("Just a moment...") is still retried. Before, the picker retried a block like any
+  error, 5 times per request, for the rest of the run, on an exit that stays blocked until the proxy
+  rotates (`docs/issues/2026_12_01_parts_direct_discovery_never_finished_audi_mini.md`).
 
 ### 3.8b Images
 
@@ -309,14 +313,14 @@ one replica — every concurrent job shares one exit IP).
   (✅ dev and prod, 2026-10-11): `cdn-product-images.revolutionparts.io`,
   `cdn-illustrations.revolutionparts.io`, `s3.amazonaws.com`, `dz310nzuyimx0.cloudfront.net` — pool 8,
   base delay 200 ms.
-- Where they come from (2026-10-30, ⬜ not yet in an image): the origin behind each CDN, not the CDN.
+- Where they come from (2026-10-30, ✅ in every image since 982d4779): the origin behind each CDN, not the CDN.
   `cdn-product-images.revolutionparts.io` and `cdn-illustrations.revolutionparts.io` are Cloudflare in front of
   `s3.amazonaws.com/rp-part-images` and `dz310nzuyimx0.cloudfront.net` (same paths, byte-identical files,
   ✅ 2026-10-30), which aren't behind Cloudflare. The CDN URL is used only when the origin doesn't have the
   file. Image downloads were most of the traffic and came from `requests`, not a browser, and on 2026-10-29 the
   CDN's 403s came just before the exit IP was banned from every RevolutionParts site
   (`docs/issues/2026_10_29_parts_direct_cloudflare_ban_one_vpn_exit.md`). The image row keeps the page's URL.
-- Where they go (2026-10-17, ⬜ dev, not yet prod): straight to the `part-images` bucket on AIStor, at the key
+- Where they go (2026-10-17; ✅ dev since 2026-11-08, prod since 2026-12-01, image 3e9ee234): straight to the `part-images` bucket on AIStor, at the key
   the image row's `bucket_path` already names (`<config>/images/<name>`, the layout the original scraper used).
   An object already there is not downloaded again. A stored image gets `saved = uploaded = true` and its BLAKE3
   hash in `image.content_hash` (renamed from `imgcache_hash`, parts_interchange revision `0003`). Before this the
@@ -330,7 +334,12 @@ one replica — every concurrent job shares one exit IP).
 - `discovery.py`, run at the start of a run when the manufacturer's last complete pass is over 90 days
   old (`--discovery auto|force|skip`, or `discovery` in the ScrapeJob params). Newest model year first,
   current year + 1 down to 7 years back (`discovery_years` per site: Alfa's catalogue starts at 2017); commits as it goes, and only a complete pass (a `scrape_run`
-  row `<config>:discovery`) resets the clock.
+  row `<config>:discovery`) resets the clock. Prod jobs set `discovery_interval_days: 30`.
+- Resumes across runs by model year (2026-12-01): each finished year records a `scrape_run` row
+  `<config>:discovery:<year>`, and a run skips the years recorded since the last complete pass (or within
+  the interval, if there is none). A year cut off part-way is listed again from its start, so a site
+  whose single year takes longer than a run's window would still never finish. Before this, Audi (14-28
+  min per year, 8 years, ~2h20m per run) restarted at 2027 every run and never reached its queue.
 - Picker warm-up: one top-level navigation to `/ajax/vehicle-picker/makes/all` (its JSON is the page
   body), then the homepage for the CSRF token; picker calls run inside the page.
 - Only the site's own makes (2026-10-13; checked on all 16 sites' `makes/all`): Mopar's picker lists 78
