@@ -18,7 +18,7 @@ Backlog imported from the retired todo store, 2026-07-06.
 
 ## Medium
 
-- [ ] **Build a dev parts-direct image from dev** — prod runs `sha256:982d4779…` (images from the S3/CloudFront origins, client 0.1.4); dev is still pinned to `sha256:32e78291…`. Build from the dev clone and pin `helm/gyopart/values-dev.yaml`.
+- [x] **Build a dev parts-direct image from dev** — done 2026-12-01: `sha256:3e9ee234…` (from `1659426`) pinned in both `values-dev.yaml` and `values-prod.yaml`; prod also writes images to the `part-images` bucket now.
 - [ ] **If image bans come back: fetch only the full-size image, make thumbnails ourselves** — the scraper downloads thumbnail and full-size; generating thumbnails halves image requests. Tabled 2026-10-30 as an if-necessary step; the origin bypass (no Cloudflare on images) may make it unnecessary.
 - [ ] **Maybe take part images from the loaded page** — the browser is already on the part page, so the image it rendered could be read from the page instead of a separate request. Likely not full resolution; check what size the page serves before relying on it.
 - [ ] **Find a parts source for pre-2017 Alfa Romeo** — parts.alfaonlineparts.com (onboarded 2026-10-13 as parts-direct config `alfa`) has OEM catalogues only from 2017 (Giulia, Stelvio, Tonale, 2019 4C; varies by trim); the 1985–95 cars, the 8C and the 2015 4C redirect to aftermarket. Mopar's picker lists Alfa too but carries only maintenance items.
