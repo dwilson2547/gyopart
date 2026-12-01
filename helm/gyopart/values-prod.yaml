@@ -23,6 +23,13 @@ scraping:
   webcacheUrl: http://webcache.scrape-stack.svc.cluster.local:8000
   imgcacheUrl: http://imgcache.scrape-stack.svc.cluster.local:8010
   requestAuthServer: request-auth-server.scrape-stack.svc.cluster.local:9000
+  # The parts-direct updater writes images here (AIStor), shared with dev: keys are the sites' own file
+  # names and only missing objects are written. Secret keys ACCESS_KEY / SECRET_KEY
+  # (example-secrets/part-images-credentials.yaml).
+  partImages:
+    endpoint: "192.168.0.10:30320"
+    bucket: part-images
+    secret: part-images-credentials
 
   pools:
     # Parts catalogue updater (parts-interchange/parts-direct/update-scraper/docs/design-v2.md). Daily,
@@ -63,7 +70,7 @@ scraping:
     # lands ~10 min before) so 4 at a time rotate through every site with work in the 17h window.
     # Browser: its own browserless sidecar (headed, scraping.browserSidecar); site traffic goes through the VPN proxy.
     parts-direct:
-      image: dwilson2547/gyopart-scraper-parts-direct@sha256:982d47795f6c803866296ef7b00f614c618ffbb1df0393d896f30619218810f7
+      image: dwilson2547/gyopart-scraper-parts-direct@sha256:3e9ee23470fce076f3fa636b02fc8a5e8079e657b27888e839d8a04d4caf5f33
       database: parts-interchange
       browserSidecar: true
       timeout: 3h
