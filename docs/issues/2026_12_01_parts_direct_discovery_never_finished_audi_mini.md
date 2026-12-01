@@ -53,7 +53,15 @@ their queues held work (pending: audi 880, mini 44). The jobs stayed Healthy bec
   (the work-queue tests need a database).
 - Argo `gyopart` synced `f7805fb`; the prod `parts-direct` Scraper CR has `3e9ee234` and the four
   `PART_IMAGES_*` variables (2026-12-01 16:41 UTC).
-- Live runs: see below.
+- Live runs, prod, 2026-12-01 (run-now, image `3e9ee234`):
+  - `parts-direct-mini`, started 17:35 UTC: discovery listed 2027 to 2020 in 4.5 min, a
+    `mini:discovery:<year>` row per year, then the complete-pass row (85 vehicles, 0 new). Its picker 403s were
+    all challenges and cleared on retry. First vehicle (2024 Cooper Clubman JCW ALL4) written 18:14: car
+    49013, 1,662 parts, 319 diagrams, 645 image rows with `saved`, `uploaded` and `content_hash` set, no
+    `imgcache_bucket`; two of them checked in the `part-images` bucket from the pod (`stat_object`).
+  - `parts-direct-audi`, started 16:43 UTC: starts at 2027 again (no year rows yet); rows for 2027, 2026
+    and 2025 by 17:23, 24 challenges and no block in the log by then. Its next scheduled run should resume
+    where this one stops, complete the pass and reach the queue: the check that audi is fixed.
 
 ## Open
 
