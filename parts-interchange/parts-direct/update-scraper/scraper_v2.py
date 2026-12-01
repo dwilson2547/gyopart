@@ -704,6 +704,10 @@ class UpdaterV2:
         except (SiteUnavailableError, InternetDownError, vpn.VpnUnavailable) as ex:
             conn.rollback()
             raise RunStopped(75, f"site unavailable during discovery: {ex}") from ex
+        except (Browser403Error, Browser429Error) as ex:
+            # Blocked: every page on the queue would be refused too, until the proxy rotates (2026-12-01).
+            conn.rollback()
+            raise RunStopped(65, f"blocked during discovery: {ex}") from ex
         except Exception as ex:  # noqa: BLE001 — the queue can still be worked; next run tries again
             conn.rollback()
             print(f"discovery failed, working the queue anyway: {type(ex).__name__}: {str(ex)[:300]}", flush=True)
