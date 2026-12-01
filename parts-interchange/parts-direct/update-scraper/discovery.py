@@ -7,6 +7,13 @@ older than DISCOVERY_INTERVAL_DAYS (✅ 90, user 2026-10-11). Upserts commit as 
 by the deadline keeps what it found; only a complete pass resets the clock (a `scrape_run` row named
 "<config>:discovery", so no schema change).
 
+A pass resumes across runs, one model year at a time: each finished year records a row
+"<config>:discovery:<year>", and the next run skips the years recorded since the last complete pass. Until
+2026-12-01 every run restarted at the newest year, so a site whose pass needs more than one run's window
+(Audi: 15-26 min per year, 8 years) re-listed the same years daily, ~1,700 picker requests through
+Cloudflare per run, and never finished or reached its queue. A year cut off part-way is listed again
+from its start.
+
 The picker's AJAX endpoints answer 403 until the session has made one top-level navigation to the
 makes endpoint (found 2026-10-11), so the pass starts there, then returns to the homepage for the CSRF
 token the picker requires.
@@ -55,13 +62,42 @@ def due(cur, config: str, interval_days: int = DISCOVERY_INTERVAL_DAYS) -> bool:
     return last is None or last < utcnow() - timedelta(days=interval_days)
 
 
-def record(cur, config: str, started: datetime, found: int, new: int) -> None:
+def year_run_name(config: str, year: int) -> str:
+    return f"{config}:discovery:{year}"
+
+
+def _insert_run(cur, name: str, started: datetime, found: int, message: str) -> None:
     cur.execute(
         """INSERT INTO scrape_run (manufacturer, started_at, completed_at, cars_processed, new_parts,
                                    updated_parts, success, error_message)
            VALUES (%s, %s, %s, %s, 0, 0, true, %s)""",
-        (run_name(config), started, utcnow(), found, f"discovery: {found} vehicles listed, {new} new"),
+        (name, started, utcnow(), found, message),
     )
+
+
+def record(cur, config: str, started: datetime, found: int, new: int) -> None:
+    _insert_run(cur, run_name(config), started, found, f"discovery: {found} vehicles listed, {new} new")
+
+
+def record_year(cur, config: str, year: int, started: datetime, found: int, new: int) -> None:
+    _insert_run(cur, year_run_name(config, year), started, found,
+                f"discovery {year}: {found} vehicles listed, {new} new")
+
+
+def years_listed(cur, config: str, years, interval_days: int = DISCOVERY_INTERVAL_DAYS) -> set[int]:
+    """The years the current pass has already listed: those with a year row newer than the last complete
+    pass and inside the interval, so a pass left unfinished for longer than the interval starts over."""
+    cur.execute("SELECT max(completed_at) FROM scrape_run WHERE manufacturer = %s AND success",
+                (run_name(config),))
+    last_pass = cur.fetchone()[0]
+    since = utcnow() - timedelta(days=interval_days)
+    if last_pass is not None and last_pass > since:
+        since = last_pass
+    names = {year_run_name(config, y): y for y in years}
+    cur.execute("SELECT DISTINCT manufacturer FROM scrape_run"
+                " WHERE manufacturer = ANY(%s) AND success AND completed_at > %s",
+                (list(names), since))
+    return {names[row[0]] for row in cur.fetchall()}
 
 
 def _id(cur, sql: str, params: tuple):
@@ -114,23 +150,39 @@ class Discovery:
     def run(self, current_year: Optional[int] = None) -> bool:
         """True if the pass completed. Raises on site/VPN trouble like any page fetch."""
         started = utcnow()
+        config = self.u.config_name
         base = self.u.base_url
         builder = RecentTreeBuilder(base, years_to_refresh=self.u.discovery_years,
                                     request_auth=self.u.request_auth,
                                     current_year=current_year)
-        # Warm-up: a top-level navigation to the makes endpoint (its JSON is the page body).
-        self.u._navigate(builder.ALL_MAKES_URL)
-        makes = oem_makes(self.u.config_name, json.loads(self.u._read(lambda: self.u._page.inner_text("body"))))
-        self.u._navigate(base)
-        builder.csrf_token = self.u._read(lambda: self.u._page.evaluate(
-            "() => document.querySelector('meta[name=\"csrf-token\"]')?.content || null"))
-
         # Next model year too: sites list it months before the calendar catches up.
         top = builder.current_year + 1
         years = range(top, builder.minimum_year - 1, -1)
+        interval = getattr(self.u, "discovery_interval_days", None) or DISCOVERY_INTERVAL_DAYS
+        with self.conn.cursor() as cur:
+            done = years_listed(cur, config, years, interval)
+        self.conn.commit()
+        todo = [y for y in years if y not in done]
+        if done:
+            print(f"discovery: resuming this pass; {', '.join(map(str, sorted(done, reverse=True)))} already listed",
+                  flush=True)
+
+        if todo:
+            # Warm-up: a top-level navigation to the makes endpoint (its JSON is the page body).
+            self.u._navigate(builder.ALL_MAKES_URL)
+            makes = oem_makes(config, json.loads(self.u._read(lambda: self.u._page.inner_text("body"))))
+            self.u._navigate(base)
+            builder.csrf_token = self.u._read(lambda: self.u._page.evaluate(
+                "() => document.querySelector('meta[name=\"csrf-token\"]')?.content || null"))
+
         page = self.u._page
-        for year in years:
-            year_new = 0
+        for year in todo:
+            if self.out_of_time():
+                print(f"discovery: out of time before {year}; {self.found} listed, {self.new} new this run;"
+                      f" the next run resumes at {year}", flush=True)
+                return False
+            year_started = utcnow()
+            year_found = year_new = 0
             for make in makes:
                 if not (make["start_year"] <= year <= make["end_year"]):
                     continue
@@ -161,15 +213,20 @@ class Discovery:
                                 cur.execute("RELEASE SAVEPOINT vehicle")
                                 self.found += 1
                                 self.new += is_new
+                                year_found += 1
                                 year_new += is_new
                         self.conn.commit()
                     if self.out_of_time():
-                        print(f"discovery: out of time in {year}; {self.found} listed, {self.new} new so far",
-                              flush=True)
+                        print(f"discovery: out of time in {year}; {self.found} listed, {self.new} new this run;"
+                              f" the next run lists {year} again", flush=True)
                         return False
-            print(f"discovery: {year} done, {year_new} new", flush=True)
+            with self.conn.cursor() as cur:
+                record_year(cur, config, year, year_started, year_found, year_new)
+            self.conn.commit()
+            print(f"discovery: {year} done, {year_found} listed, {year_new} new", flush=True)
         with self.conn.cursor() as cur:
-            record(cur, self.u.config_name, started, self.found, self.new)
+            record(cur, config, started, self.found, self.new)
         self.conn.commit()
-        print(f"discovery complete: {self.found} vehicles listed, {self.new} new, {self.skipped} skipped", flush=True)
+        print(f"discovery complete: {self.found} vehicles listed, {self.new} new, {self.skipped} skipped this run"
+              + (f" ({len(done)} years listed by earlier runs)" if done else ""), flush=True)
         return True

@@ -16,11 +16,20 @@ ensure_singlethreaded_src_path()
 from request_auth_client import RequestAuthClient
 from utils import format_print_msg
 from utils.Constants import Steps, keys
-from utils.Exceptions import TreeBuilderError
+from utils.Exceptions import Browser403Error, TreeBuilderError
 
 if TYPE_CHECKING:
     from playwright.sync_api import Page
 
+
+# Cloudflare's block page, unlike its "Just a moment..." challenge, does not clear on retry: the exit is
+# blocked until the VPN proxy rotates. Until 2026-12-01 the picker retried it like any error, 5 times per
+# request, for the rest of the run (CachedParser.BLOCKED_MARKERS is the page-fetch equivalent).
+BLOCK_PAGE_MARKERS = ("Attention Required!", "Sorry, you have been blocked")
+
+
+def is_hard_block(status: int, body: str) -> bool:
+    return status == 403 and any(m in body for m in BLOCK_PAGE_MARKERS)
 
 class RecentTreeBuilder:
     def __init__(
@@ -144,6 +153,8 @@ class RecentTreeBuilder:
                     permit.set_status(result["status"])
                     if result["status"] != 200:
                         print(f"[picker] GET {self.PICKER_AJAX_URL} → {result['status']}: {result['body'][:400]}")
+                        if is_hard_block(result["status"], result["body"]):
+                            raise Browser403Error(f"picker blocked by Cloudflare ({result['status']})")
                         raise Exception(f"HTTP {result['status']}")
                     result_data = json.loads(result["body"])
                 else:
@@ -154,6 +165,8 @@ class RecentTreeBuilder:
                     resp = session.get(url, headers=headers)
                     permit.set_status(resp.status_code)
                     result_data = resp.json()
+            except Browser403Error:
+                raise  # the exit is blocked until the proxy rotates: retrying only digs deeper
             except Exception as ex:
                 permit.set_status(0)
                 if retries > 3:
