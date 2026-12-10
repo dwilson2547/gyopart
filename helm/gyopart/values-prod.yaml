@@ -65,10 +65,13 @@ scraping:
 
   scrapers:
     # One image for every manufacturer site, one job per site. Runs are capped at 8h (user, 2026-12-10;
-    # SCRAPE_DEADLINE lands ~10 min before). 4 at a time × 24h = 96 run-hours a day, fewer than 8h × the
-    # ~18 sites with a backlog, so the pool is OverCommitted: ~12 sites run a day and the rest go first the
-    # next day (operator catch-up). It fits again once 12 or fewer sites have work. Was 3h in a 17h window.
-    # Browser: its own browserless sidecar (headed, scraping.browserSidecar); site traffic goes through the VPN proxy.
+    # SCRAPE_DEADLINE lands ~10 min before). 5 at a time × 24h = 120 run-hours a day, fewer than 8h × the
+    # ~18 sites with a backlog, so the pool is OverCommitted: ~15 sites run a day and the rest go first the
+    # next day (operator catch-up). It fits again once 15 or fewer sites have work. Was 3h in a 17h window.
+    # Browser: its own browserless sidecar (headed, scraping.browserSidecar).
+    # VPN: since 2026-12-10 each run takes its own exit from the cluster's ProxyPool `vpn` (4 NordVPN + 1 MEGA,
+    # at most 2 runs per proxy, MEGA 1; infra/cluster-config/vpn/proxypool.yml), written into VPN_PROXY_URL.
+    # Concurrency 5 = one run per exit (user, 2026-12-10); was 4 runs sharing one Nord exit.
     parts-direct:
       image: dwilson2547/gyopart-scraper-parts-direct@sha256:92614e66beb4df18b966b0f5da9e9a75e2b4a0a7431e87bd2a92376e6bac534e
       database: parts-interchange
@@ -76,10 +79,12 @@ scraping:
       timeout: 8h
       health: {minItems: 0, maxDropPct: 100}
       policy:
-        concurrency: 4
+        concurrency: 5
         spacing: {min: 2m, jitter: 3m}
         retry: {attempts: 3, backoff: {initial: 15m, factor: 2, max: 1h}}
+      proxy: {pool: vpn, env: [VPN_PROXY_URL]}
       env:
+        # Overridden per run by the proxy pool above.
         - {name: VPN_PROXY_URL, value: "http://nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118"}
         - {name: NO_PROXY, value: ".svc.cluster.local,.cluster.local,localhost,127.0.0.1"}
         - {name: BROWSERLESS_URL, value: "ws://localhost:3000/chromium"}
