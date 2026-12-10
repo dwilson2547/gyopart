@@ -151,7 +151,12 @@ One run = one browser session working the queue until a time budget is spent:
 3. **Claim targets** in order: `pending`, then `failed` with backoff, then `done` older than
    `refresh_after` (✅ 180 days, user 2026-10-11), oldest first.
 4. **Scrape one vehicle** with the existing per-car crawl (categories → diagrams → parts, through
-   webcache/imgcache), collecting everything in memory.
+   webcache/imgcache), collecting everything in memory. **A part's page is read at most once:** part
+   numbers this manufacturer already has with a title are linked without reading their page, matched on
+   (manufacturer, part number) — never on the URL, which changes when a site renames a part or moves
+   domain (2026-12-10, issue `docs/issues/2026_12_10_parts_direct_part_pages_reread_url_matching.md`).
+   webcache is read with no age limit, so a page read once is never fetched live again while webcache
+   holds it; discovery doesn't read through the cache.
 5. **Write it in one transaction** (§3.5), then mark the target. Wait `spacing + jitter` (⬜ 20–60 s)
    before the next vehicle.
 6. Stop when `SCRAPE_DEADLINE` is near, the queue is empty, or a stop condition fires (§3.4). Write a
@@ -393,6 +398,11 @@ stamp the current schema as the baseline, and write one revision for the §3.1 c
 roughly 50 minutes per vehicle including every part page. Later vehicles reuse part pages already
 fetched (parts are shared across a manufacturer), so the real figure for the backlog should be lower —
 unmeasured until the first runs.
+
+Measured 2026-11-10 → 2026-12-10 (prod run logs): 1,581 vehicles in ~1,057 run-hours (~1.5 vehicles/h,
+0.24/h for Audi to 3.4/h for Mopar); 260,725 part pages queued for 76,750 new parts. Most of the rest
+were parts already stored under another URL, re-read until known parts were matched on part number
+(2026-12-10).
 
 At 50 minutes per vehicle, 3,492 vehicles ≈ 2,900 hours of scraping. Against the current
 `junkyard-inventory`-style business hours (50 h/week) that is over a year. Options:
