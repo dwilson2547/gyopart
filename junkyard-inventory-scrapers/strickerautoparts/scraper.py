@@ -260,6 +260,14 @@ def _full_crawl(
     return list(vehicles.values())
 
 
+# The latest-arrivals page lists the newest ~60 vehicles, newest first. An incremental run trusts it
+# only when its oldest cards reach back into vehicles we already hold: then everything newer is on the
+# page. Known vehicles are skipped rather than ending the scan, because the order is the yard's own
+# date entry: a speedwayap.com card dated 2027-05-01 sat on top for five weeks (Nov-Dec 2026) and,
+# being known, stopped every run before the real arrivals below it (0 new per run).
+OVERLAP_CARDS = 10
+
+
 def _latest_arrivals_crawl(
     http: requests.Session,
     web_cache: WebCacheClient,
@@ -268,22 +276,20 @@ def _latest_arrivals_crawl(
 ) -> tuple[list[dict], bool]:
     """
     Returns (new_vehicles, need_full_crawl).
-    need_full_crawl=True when no known VIN appears in the 60 latest entries.
+    need_full_crawl=True when none of the OVERLAP_CARDS oldest cards is a known VIN: the page doesn't
+    reach back to what we hold, so arrivals may have scrolled off it since the last run.
     """
     html = _fetch(http, web_cache, request_auth, BASE_URL + "latest-arrivals/")
     cards = _parse_vehicle_cards(html)
     logger.info("Latest arrivals: %d cards", len(cards))
 
-    new_vehicles = []
-    for card in cards:
-        if card["vin"] in known_vins:
-            logger.info("Known VIN %s found — incremental run stops here", card["vin"])
-            return new_vehicles, False
-        new_vehicles.append(card)
+    if not any(card["vin"] in known_vins for card in cards[-OVERLAP_CARDS:]):
+        logger.info("Oldest %d latest-arrivals cards are all new — falling back to full crawl", OVERLAP_CARDS)
+        return [], True
 
-    logger.info("No known VINs in latest-arrivals — falling back to full crawl")
-    return [], True
-
+    new_vehicles = {card["vin"]: card for card in cards if card["vin"] not in known_vins}
+    logger.info("Latest arrivals: %d known, %d new", len(cards) - len(new_vehicles), len(new_vehicles))
+    return list(new_vehicles.values()), False
 
 def _ensure_location(db: Session, now: datetime) -> int:
     obj = db.query(Location).filter_by(source=SOURCE, source_location_id="1").first()

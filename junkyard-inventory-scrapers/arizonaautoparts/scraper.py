@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 # Site:     Arizona Auto Parts (https://arizonaautoparts.com)
-# Platform: URG IIS Pro v2 — SSR make/model crawl
-# Strategy: GET /parts/makes/ → /parts/{MAKE}/ → /parts/{MAKE}/{MODEL}/ → parse .card-price divs
+# Platform: Shopify storefront (since ~2026-12; was URG IIS Pro v2 until then)
+# Strategy: static-html — GET /blogs/latest-arrivals?page=N, parse article.az-arr cards, follow rel=next
 # Dedup key: VIN (stored as source_key)
-# Locations: 2 yards (Phoenix, Tucson) unified under urgid AZ03; inferred from stock suffix
+# Locations: 2 yards (Phoenix, Tucson) on one site; inferred from the stock number's letter suffix
 # Source identifier: "arizona_auto_parts"
+# Last recon: 2026-12-09 — robots.txt allows /blogs/ for *; 24 cards a page, 5 pages (~120 vehicles,
+#   about two weeks of arrivals). The old /parts/makes/ full inventory is gone and /products.json
+#   answers 429, so the yard's whole stock can no longer be listed: runs are additive, nothing is
+#   deactivated (vehicles from the old full crawls stay as they were).
 
 import logging
-import sys
-from pathlib import Path
 import os
 import re
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urljoin
 
 import requests
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -31,9 +36,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 BASE_URL                = "https://arizonaautoparts.com/"
+ARRIVALS_URL            = BASE_URL + "blogs/latest-arrivals"
 DOMAIN                  = "arizonaautoparts.com"
 SOURCE                  = "arizona_auto_parts"
 CLIENT_NAME             = "arizona_auto_parts"
+MAX_PAGES               = 20  # 5 in practice; a cap in case rel=next ever loops
 
 WEBCACHE_URL            = os.environ.get("WEBCACHE_URL", "http://webcache.scrapestack.local")
 WEBCACHE_TIMEOUT        = float(os.environ.get("WEBCACHE_TIMEOUT", "30.0"))
@@ -49,7 +56,21 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.5",
 }
 
-# Stock suffix → location metadata.  "U" = unclassified; address unknown.
+# Theme markup (Shopify theme "az"). Only this block should need changing on a redesign.
+SELECTORS = {
+    "card":     "article.az-arr",
+    "stock":    "p.az-card__tag b.az-id",
+    "title":    "h2.az-arr__title",          # "2017 Ford Explorer"
+    "facts":    "dl.az-arr__facts > div",    # <dt>VIN|Miles|Arrived</dt><dd>…</dd>
+    "image":    "a.az-arr__img img",         # absent when the car has no photo yet
+    "next":     "nav.az-pages a[rel=next]",
+}
+
+# Makes of more than one word, as they appear in card titles. Everything else is one word.
+MULTI_WORD_MAKES = ("ALFA ROMEO", "ASTON MARTIN", "LAND ROVER", "ROLLS ROYCE", "ROLLS-ROYCE")
+
+# Stock suffix → location metadata.  "U" = unclassified; address unknown. The new site also shows
+# H and U suffixes (2026-12); both go to U.
 _LOCATION_DEFS = {
     "A": {
         "source_location_id": "A",
@@ -108,43 +129,15 @@ def _fetch(
     return resp.text
 
 
-def _labeled_text(card_soup, label: str) -> str | None:
-    """Return the text immediately after <b>label:</b> (handles trailing space before colon)."""
-    b = card_soup.find(
-        "b",
-        string=re.compile(rf"^\s*{re.escape(label)}\s*:?\s*$", re.IGNORECASE),
-    )
-    if not b:
-        return None
-    sibling = b.next_sibling
-    if isinstance(sibling, NavigableString):
-        val = str(sibling).strip().lstrip(":").strip()
-        return val or None
-    return None
-
-
-def _parse_year(raw: str | None) -> int | None:
-    if not raw:
-        return None
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return None
-
-
 def _parse_mileage(raw: str | None) -> int | None:
-    if not raw:
-        return None
-    try:
-        return int(raw.strip().replace(",", ""))
-    except ValueError:
-        return None
+    digits = re.sub(r"[^\d]", "", raw or "")
+    return int(digits) if digits else None
 
 
 def _parse_arrival_date(raw: str | None) -> datetime | None:
     if not raw:
         return None
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y"):
+    for fmt in ("%B %d, %Y", "%b %d, %Y", "%Y-%m-%d", "%m/%d/%Y"):
         try:
             return datetime.strptime(raw.strip(), fmt)
         except ValueError:
@@ -160,136 +153,80 @@ def _stock_suffix(stock: str) -> str:
     return "U"
 
 
-def _parse_card(card_div) -> dict | None:
-    """Parse a single .card-price vehicle card. Returns None if VIN is missing or invalid."""
-    stock = card_div.get("id", "").strip()
-    if not stock:
+def _split_title(title: str) -> tuple[int | None, str | None, str | None]:
+    """'2014 Land Rover Range Rover Sport' → (2014, 'LAND ROVER', 'RANGE ROVER SPORT'). Upper case, as
+    the old site gave make/model and as existing rows (and yard rules) hold them."""
+    words = title.upper().split()
+    year = int(words[0]) if words and re.fullmatch(r"\d{4}", words[0]) else None
+    rest = " ".join(words[1:] if year else words)
+    for make in MULTI_WORD_MAKES:
+        if rest == make or rest.startswith(make + " "):
+            return year, make, rest[len(make):].strip() or None
+    make, _, model = rest.partition(" ")
+    return year, make or None, model or None
+
+
+def _parse_card(card) -> dict | None:
+    """One article.az-arr card. None when the stock number or a 17-character VIN is missing."""
+    stock_el = card.select_one(SELECTORS["stock"])
+    stock = stock_el.get_text(strip=True) if stock_el else ""
+    facts = {}
+    for row in card.select(SELECTORS["facts"]):
+        dt, dd = row.find("dt"), row.find("dd")
+        if dt and dd:
+            facts[dt.get_text(strip=True).lower()] = dd.get_text(strip=True)
+    vin = facts.get("vin", "").upper()
+    if not stock or len(vin) != 17:
         return None
 
-    vin_raw = _labeled_text(card_div, "Vin")
-    if not vin_raw or len(vin_raw) != 17:
-        return None
+    title_el = card.select_one(SELECTORS["title"])
+    year, make, model = _split_title(title_el.get_text(" ", strip=True) if title_el else "")
 
-    make_model_raw = _labeled_text(card_div, "Make/Model")
-    make, model = None, None
-    if make_model_raw:
-        parts = make_model_raw.split(None, 1)
-        make = parts[0] if parts else None
-        model = parts[1] if len(parts) > 1 else None
-
-    img = card_div.find("img")
-    preview_image_url = None
-    if img:
-        preview_image_url = img.get("src") or img.get("data-src")
+    img = card.select_one(SELECTORS["image"])
+    preview = img.get("src") if img else None
+    if preview and preview.startswith("//"):
+        preview = "https:" + preview
 
     return {
         "stock":             stock,
         "suffix":            _stock_suffix(stock),
-        "vin":               vin_raw,
-        "year":              _parse_year(_labeled_text(card_div, "Year")),
+        "vin":               vin,
+        "year":              year,
         "make":              make,
         "model":             model,
-        "mileage":           _parse_mileage(_labeled_text(card_div, "Miles")),
-        "arrival_date":      _parse_arrival_date(_labeled_text(card_div, "Arrive Date")),
-        "preview_image_url": preview_image_url,
+        "mileage":           _parse_mileage(facts.get("miles")),
+        "arrival_date":      _parse_arrival_date(facts.get("arrived")),
+        "preview_image_url": preview,
     }
 
 
-def _parse_vehicle_cards(html: str) -> list[dict]:
+def _parse_page(html: str) -> tuple[list[dict], str | None]:
+    """Cards on one listing page, and the absolute URL of the next page (None on the last)."""
     soup = BeautifulSoup(html, "html.parser")
-    results, skipped = [], 0
-    for card in soup.find_all("div", class_="card-price"):
-        parsed = _parse_card(card)
-        if parsed:
-            results.append(parsed)
-        else:
-            skipped += 1
-    if skipped:
-        logger.debug("Skipped %d cards (no VIN)", skipped)
-    return results
+    cards = soup.select(SELECTORS["card"])
+    vehicles = [v for v in (_parse_card(c) for c in cards) if v]
+    if len(vehicles) < len(cards):
+        logger.info("Skipped %d cards without stock number or VIN", len(cards) - len(vehicles))
+    nxt = soup.select_one(SELECTORS["next"])
+    return vehicles, (urljoin(BASE_URL, nxt["href"]) if nxt and nxt.get("href") else None)
 
 
-def _fetch_makes(
-    http: requests.Session,
-    web_cache: WebCacheClient,
-    request_auth: RequestAuthClient,
-) -> list[str]:
-    html = _fetch(http, web_cache, request_auth, BASE_URL + "parts/makes/")
-    soup = BeautifulSoup(html, "html.parser")
-    makes, seen = [], set()
-    for a in soup.find_all("a", href=True):
-        # Make links dropped their trailing slash in 2026 (/parts/ACURA); model links still have one.
-        m = re.search(r"/parts/([A-Z0-9_]+)/?$", a["href"])
-        if m:
-            make = m.group(1)
-            if make not in seen:
-                makes.append(make)
-                seen.add(make)
-    logger.info("Found %d makes", len(makes))
-    return makes
-
-
-def _fetch_models(
-    http: requests.Session,
-    web_cache: WebCacheClient,
-    request_auth: RequestAuthClient,
-    make: str,
-) -> list[str]:
-    html = _fetch(http, web_cache, request_auth, BASE_URL + f"parts/{make}/")
-    soup = BeautifulSoup(html, "html.parser")
-    models, seen = [], set()
-    for a in soup.find_all("a", href=True):
-        m = re.search(rf"/parts/{re.escape(make)}/([^/]+)/$", a["href"])
-        if m:
-            model = m.group(1)
-            if model not in seen:
-                models.append(model)
-                seen.add(model)
-    return models
-
-
-def _full_crawl(
+def _crawl_arrivals(
     http: requests.Session,
     web_cache: WebCacheClient,
     request_auth: RequestAuthClient,
 ) -> list[dict]:
     vehicles: dict[str, dict] = {}
-    makes = _fetch_makes(http, web_cache, request_auth)
-    for make in makes:
-        models = _fetch_models(http, web_cache, request_auth, make)
-        for model in models:
-            url = BASE_URL + f"parts/{make}/{model}/"
-            html = _fetch(http, web_cache, request_auth, url)
-            for card in _parse_vehicle_cards(html):
-                vehicles[card["vin"]] = card
-        logger.info("  %s: %d unique vehicles so far", make, len(vehicles))
-    logger.info("Full crawl complete: %d unique vehicles", len(vehicles))
+    url, pages = ARRIVALS_URL, 0
+    while url and pages < MAX_PAGES:
+        found, url = _parse_page(_fetch(http, web_cache, request_auth, url))
+        pages += 1
+        if pages == 1 and not found:
+            raise Broken("0 vehicles on the first latest-arrivals page — possible layout change")
+        for v in found:
+            vehicles.setdefault(v["vin"], v)
+        logger.info("Page %d: %d vehicles (%d so far)", pages, len(found), len(vehicles))
     return list(vehicles.values())
-
-
-def _latest_arrivals_crawl(
-    http: requests.Session,
-    web_cache: WebCacheClient,
-    request_auth: RequestAuthClient,
-    known_vins: set[str],
-) -> tuple[list[dict], bool]:
-    """
-    Returns (new_vehicles, need_full_crawl).
-    need_full_crawl=True when no known VIN appears in the 60 latest entries.
-    """
-    html = _fetch(http, web_cache, request_auth, BASE_URL + "latest-arrivals/")
-    cards = _parse_vehicle_cards(html)
-    logger.info("Latest arrivals: %d cards", len(cards))
-
-    new_vehicles = []
-    for card in cards:
-        if card["vin"] in known_vins:
-            logger.info("Known VIN %s found — incremental run stops here", card["vin"])
-            return new_vehicles, False
-        new_vehicles.append(card)
-
-    logger.info("No known VINs in latest-arrivals — falling back to full crawl")
-    return [], True
 
 
 def _ensure_locations(db: Session, now: datetime) -> dict[str, int]:
@@ -312,24 +249,15 @@ def _ensure_locations(db: Session, now: datetime) -> dict[str, int]:
     return location_ids
 
 
-def _get_known_vins(db: Session) -> set[str]:
-    rows = (
-        db.query(Vehicle.source_key)
-        .filter(Vehicle.source == SOURCE, Vehicle.is_active.is_(True))
-        .all()
-    )
-    return {r[0] for r in rows}
-
-
 def _upsert_vehicles(
     db: Session,
     location_ids: dict[str, int],
     vehicles: list[dict],
     now: datetime,
-    full_crawl_mode: bool,
-) -> tuple[int, int, int]:
+) -> tuple[int, int]:
+    """Insert or refresh each listed vehicle, one statement per row. Additive: the listing shows
+    recent arrivals only, so a vehicle missing from it is no evidence it left the yard."""
     current_vins = {v["vin"] for v in vehicles}
-
     existing_vins: set[str] = {
         row[0]
         for row in db.query(Vehicle.source_key)
@@ -340,60 +268,32 @@ def _upsert_vehicles(
     new_count = updated_count = 0
     for data in vehicles:
         vin = data["vin"]
-        suffix = data["suffix"]
-        location_id = location_ids.get(suffix, location_ids["U"])
+        location_id = location_ids.get(data["suffix"], location_ids["U"])
+        fields = {
+            "location_id":       location_id,
+            "year":              data.get("year"),
+            "make":              data.get("make"),
+            "model":             data.get("model"),
+            "mileage":           data.get("mileage"),
+            "arrival_date":      data.get("arrival_date"),
+            "preview_image_url": data.get("preview_image_url"),
+        }
         stmt = (
             pg_insert(Vehicle)
-            .values(
-                location_id=location_id,
-                source=SOURCE,
-                source_key=vin,
-                vin=vin,
-                year=data.get("year"),
-                make=data.get("make"),
-                model=data.get("model"),
-                mileage=data.get("mileage"),
-                arrival_date=data.get("arrival_date"),
-                preview_image_url=data.get("preview_image_url"),
-                is_active=True,
-                first_seen_at=now,
-                last_seen_at=now,
-            )
+            .values(source=SOURCE, source_key=vin, vin=vin, is_active=True,
+                    first_seen_at=now, last_seen_at=now, **fields)
             .on_conflict_do_update(
                 constraint="uq_vehicle_source",
-                set_={
-                    "location_id":       location_id,
-                    "year":              data.get("year"),
-                    "make":              data.get("make"),
-                    "model":             data.get("model"),
-                    "mileage":           data.get("mileage"),
-                    "arrival_date":      data.get("arrival_date"),
-                    "preview_image_url": data.get("preview_image_url"),
-                    "last_seen_at":      now,
-                    "is_active":         True,
-                },
+                set_={**fields, "last_seen_at": now, "is_active": True},
             )
         )
         db.execute(stmt)
+        db.commit()
         if vin in existing_vins:
             updated_count += 1
         else:
             new_count += 1
-
-    removed_count = 0
-    if full_crawl_mode:
-        removed_count = (
-            db.query(Vehicle)
-            .filter(
-                Vehicle.source == SOURCE,
-                Vehicle.is_active.is_(True),
-                ~Vehicle.source_key.in_(current_vins),
-            )
-            .update({"is_active": False}, synchronize_session="fetch")
-        )
-
-    db.commit()
-    return new_count, updated_count, removed_count
+    return new_count, updated_count
 
 
 def main() -> dict:
@@ -403,45 +303,20 @@ def main() -> dict:
 
     with Session(engine) as db:
         location_ids = _ensure_locations(db, now)
-        known_vins = _get_known_vins(db)
         run = ScrapeRun(source=SOURCE, location_id=None, started_at=now)
         db.add(run)
         db.commit()
         db.refresh(run)
         run_id = run.id
 
-    full_crawl_mode = True
     try:
         with WebCacheClient(WEBCACHE_URL, timeout=WEBCACHE_TIMEOUT) as web_cache:
-            http = requests.Session()
-
-            if not known_vins:
-                logger.info("First run — doing full crawl")
-                vehicles = _full_crawl(http, web_cache, request_auth)
-            else:
-                new_vehicles, need_full = _latest_arrivals_crawl(
-                    http, web_cache, request_auth, known_vins
-                )
-                if need_full:
-                    vehicles = _full_crawl(http, web_cache, request_auth)
-                else:
-                    vehicles = new_vehicles
-                    full_crawl_mode = False
-                    logger.info("Incremental mode: %d new vehicles", len(vehicles))
-
-        if full_crawl_mode and not vehicles:
-            raise Broken("0 vehicles parsed — possible layout change")
+            vehicles = _crawl_arrivals(requests.Session(), web_cache, request_auth)
 
         with Session(engine) as db:
-            new_c, updated_c, removed_c = _upsert_vehicles(
-                db, location_ids, vehicles, now, full_crawl_mode
-            )
+            new_c, updated_c = _upsert_vehicles(db, location_ids, vehicles, now)
 
-        logger.info(
-            "Run complete — new=%d  updated=%d  removed=%d  total=%d  mode=%s",
-            new_c, updated_c, removed_c, len(vehicles),
-            "full_crawl" if full_crawl_mode else "incremental",
-        )
+        logger.info("Run complete — listed=%d  new=%d  updated=%d", len(vehicles), new_c, updated_c)
 
         with Session(engine) as db:
             run = db.get(ScrapeRun, run_id)
@@ -449,23 +324,15 @@ def main() -> dict:
             run.total_in_feed = len(vehicles)
             run.new_vehicles = new_c
             run.updated_vehicles = updated_c
-            run.removed_vehicles = removed_c
+            run.removed_vehicles = 0
             run.success = True
             db.commit()
 
-        return {"items": len(vehicles), "new": new_c, "updated": updated_c, "removed": removed_c}
-
-    except Broken as exc:
-        with Session(engine) as db:
-            run = db.get(ScrapeRun, run_id)
-            run.completed_at = _utcnow()
-            run.error_message = str(exc)[:1000]
-            run.success = False
-            db.commit()
-        raise
+        return {"items": len(vehicles), "new": new_c, "updated": updated_c, "removed": 0}
 
     except Exception as exc:
-        logger.exception("Scraper failed: %s", exc)
+        if not isinstance(exc, Broken):
+            logger.exception("Scraper failed: %s", exc)
         with Session(engine) as db:
             run = db.get(ScrapeRun, run_id)
             run.completed_at = _utcnow()

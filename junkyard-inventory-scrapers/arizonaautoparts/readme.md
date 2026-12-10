@@ -1,5 +1,19 @@
 # Arizona Auto Parts — Inventory Scraper Strategy
 
+## Current (2026-12-09): Shopify latest-arrivals blog
+
+The site moved to Shopify around 2026-12-07; the IIS Pro pages below (`/parts/makes/`,
+`/latest-arrivals/`) are gone. `scraper.py` now reads `https://arizonaautoparts.com/blogs/latest-arrivals`
+and follows `nav.az-pages a[rel=next]` (24 cards a page, 5 pages: ~120 vehicles, about two weeks of
+arrivals). Each `article.az-arr` card has the stock number (`p.az-card__tag b.az-id`, suffix A/B = yard),
+the title `YYYY Make Model`, and `<dt>VIN|Miles|Arrived</dt>` facts; Miles is missing on a few cards and
+the photo until the car is photographed. robots.txt allows `/blogs/` for `*` (it disallows only
+`/blogs/*+*`). `/products.json` answered 429 after a few requests at recon, so the parts catalogue is
+not a way to list the whole yard. Runs are additive: nothing is deactivated, because the listing only
+shows recent arrivals. The 2026-10 notes below describe the old site.
+
+---
+
 **URL:** https://arizonaautoparts.com/search-inventory/  
 **Platform:** URG IIS Pro v2 (`iis-pro-v2` WP plugin)  
 **Yard ID:** `AZ03`
