@@ -70,7 +70,7 @@ scraping:
     # lands ~10 min before) so 4 at a time rotate through every site with work in the 17h window.
     # Browser: its own browserless sidecar (headed, scraping.browserSidecar); site traffic goes through the VPN proxy.
     parts-direct:
-      image: dwilson2547/gyopart-scraper-parts-direct@sha256:3e9ee23470fce076f3fa636b02fc8a5e8079e657b27888e839d8a04d4caf5f33
+      image: dwilson2547/gyopart-scraper-parts-direct@sha256:6c9ae66fe0e62b5e63b619e1486a7d38e966e94fb3e72158971833f59e287d76
       database: parts-interchange
       browserSidecar: true
       timeout: 3h
