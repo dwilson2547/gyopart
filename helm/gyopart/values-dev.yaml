@@ -225,7 +225,9 @@ scraping:
         spacing: {min: 2m, jitter: 3m}
         retry: {attempts: 3, backoff: {initial: 15m, factor: 2, max: 1h}}
       env:
-        - {name: VPN_PROXY_URL, value: "http://nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118"}
+        # 2026-12-10: dev tries the MEGA VPN proxy (a second exit, rotating every 20 min like Nord's) to see
+        # whether RevolutionParts' Cloudflare lets real runs through it; prod stays on Nord.
+        - {name: VPN_PROXY_URL, value: "http://megavpn-proxy-entrypoint.vpn.svc.cluster.local:8118"}
         - {name: NO_PROXY, value: ".svc.cluster.local,.cluster.local,localhost,127.0.0.1"}
         - {name: BROWSERLESS_URL, value: "ws://localhost:3000/chromium"}
       resources:
