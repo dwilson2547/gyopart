@@ -236,7 +236,7 @@ scraping:
         limits: {memory: 1Gi}
       jobs:
         # Suspended: prod runs the updater now (dev was the pilot), and one site shouldn't be scraped twice.
-        parts-direct-mopar: {pool: parts-direct, params: {config: fiat}, suspend: true}
+        parts-direct-mopar: {pool: parts-direct, params: {config: fiat, refresh: false}, suspend: true}
         # New site (2026-10-13): Alfa Romeo, OEM catalogues from 2017 only, so discovery reaches back 10 years.
         parts-direct-alfa: {pool: parts-direct, params: {config: alfa, refresh: false, discovery_years: 10, discovery_interval_days: 30}}
         # New domains (2026-10-16, design-v2 §0): one manual run each to see whether Cloudflare clears through the VPN.

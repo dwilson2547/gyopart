@@ -87,8 +87,9 @@ scraping:
         requests: {cpu: 250m, memory: 512Mi}
         limits: {memory: 1Gi}
       jobs:
-        # Mopar (the full catalogue lives on the 'fiat' site): backlog of never-filled vehicles, refresh on.
-        parts-direct-mopar: {pool: parts-direct, params: {config: fiat, discovery_interval_days: 30}}
+        # Mopar (the full catalogue lives on the 'fiat' site): backlog of never-filled vehicles. Refresh off
+        # like every other site since 2026-12-10 (user: fill the dataset, don't re-scrape what we have).
+        parts-direct-mopar: {pool: parts-direct, params: {config: fiat, refresh: false, discovery_interval_days: 30}}
         # Every other site changes rarely (user, 2026-10-11): new vehicles only, looked for monthly.
         # New domains 2026-10-16, each proven by a dev run (design-v2 §0): vw, mazda, and audi/acura/porsche
         # on <make>.oempartsonline.com. No suzuki job: its catalogue is complete (Suzuki left the US in 2013).
