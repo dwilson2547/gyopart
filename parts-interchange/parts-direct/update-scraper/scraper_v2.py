@@ -7,7 +7,7 @@ one transaction → pause → next, until the deadline, the queue is empty, or a
 Stop conditions raise RunStopped with an exit code for scrape-job-manager:
   75 transient — site unavailable (maintenance / challenge that doesn't clear / several pages in a row
      timing out or 5xx after retries), VPN down
-  65 blocked/broken — 403/429, or 5 vehicles in a row failed
+  65 blocked/broken — 403/429, 5 vehicles in a row failed, or 25 in a row gone from the site
 """
 from __future__ import annotations
 
@@ -46,6 +46,12 @@ if TYPE_CHECKING:
     from playwright.sync_api import BrowserContext, Page
 
 MAX_CONSECUTIVE_FAILURES = 5
+# Vehicles whose page is gone (VehicleGone) have their own, longer streak: a stale batch of renamed
+# slugs is normal queue debris, while dozens in a row would mean the site itself changed.
+MAX_CONSECUTIVE_GONE = 25
+# A vehicle survives a few dead category links (MAX_DEAD_CATEGORY_SHARE of its categories); more than
+# that and the crawl would store a car with a hole in it, so the vehicle fails instead.
+MAX_DEAD_CATEGORY_SHARE = 0.1
 CHALLENGE_WAIT_S = 45
 MAX_RECONNECTS = 3  # browser losses per run before stopping (exit 75)
 # A tab's renderer grows for as long as it lives: one reused for a whole run reached 6.8 GB in 46 min
@@ -182,6 +188,18 @@ def _path(url: str) -> str:
     return urlparse(url or "").path.rstrip("/")
 
 
+def _on_site(url: str, base_url: str) -> str:
+    """url on base_url's host. Queue rows seeded from the 2024 scrape can keep a site's old domain, and
+    discovery rewrites only the vehicles it lists: Mazda's moved from www.mazdapartsdirect.com (Cloudflare
+    never clears it from the VPN) to www.mazdapartdirect.com on 2026-10-16, and its first old-domain
+    vehicle stopped every run at a challenge page from 2026-12-01. Both are RevolutionParts stores with
+    the same /v-… slugs; a vehicle the new store lacks ends as VehicleGone."""
+    u, b = urlparse(url or ""), urlparse(base_url)
+    if not u.netloc or u.netloc == b.netloc:
+        return url
+    return u._replace(scheme=b.scheme, netloc=b.netloc).geturl()
+
+
 class RunStopped(Exception):
     def __init__(self, exit_code: int, reason: str):
         super().__init__(reason)
@@ -205,6 +223,42 @@ class SiteMoved(Exception):
 
 class VehicleMoved(Exception):
     """The vehicle's URL redirects elsewhere on the site (slugs changed): fail it, never 'no catalogue'."""
+
+
+class VehicleGone(VehicleMoved):
+    """The vehicle's page no longer exists: it redirects to its own model page, or the site answers
+    'Page Not Found'. The site renamed the trim/engine slug and discovery queued the new URL (Volvo 2023:
+    …--2-0l-l4-mild-hybrid-ev-gas-mhev became …--2-0l-l4-electric-gas). Failed like any move, but counted
+    on its own streak (MAX_CONSECUTIVE_GONE): five stale ones in a row ended every Volvo run within
+    minutes, Nov-Dec 2026."""
+
+
+class PageNotFound(PageRetrievalError):
+    """The site answered and the page doesn't exist (404, or its 'Page Not Found' page): a dead link, not
+    an outage."""
+
+
+class FailureStreaks:
+    """Vehicles failing back to back end the run: MAX_CONSECUTIVE_FAILURES means site or tunnel trouble.
+    Gone vehicles count on their own streak, and neither resets the other."""
+
+    def __init__(self) -> None:
+        self.failed = self.gone = 0
+
+    def ok(self) -> None:
+        self.failed = self.gone = 0
+
+    def record(self, ex: BaseException) -> Optional[str]:
+        """Count one failed vehicle; the stop reason when a streak reaches its limit, else None."""
+        if isinstance(ex, VehicleGone):
+            self.gone += 1
+            if self.gone >= MAX_CONSECUTIVE_GONE:
+                return f"{self.gone} vehicles in a row gone from the site; last: {ex}"
+            return None
+        self.failed += 1
+        if self.failed >= MAX_CONSECUTIVE_FAILURES:
+            return f"{self.failed} vehicles failed in a row; last: {ex}"
+        return None
 
 
 class NoCatalog(Exception):
@@ -490,7 +544,7 @@ class UpdaterV2:
             resp = self._navigate_retrying(url)
             self.last_final_url = self._page.url
             if resp is not None and resp.status == 404:
-                raise PageRetrievalError(f"404: {url}")
+                raise PageNotFound(f"404: {url}")
             content = self._content()
             self.last_final_url = self._page.url  # a script redirect may have moved it since goto
             try:
@@ -502,7 +556,7 @@ class UpdaterV2:
                 # One fresh session in case it was a challenge tied to the old one.
                 self._open_session()
         if not ok:
-            raise PageRetrievalError(f"page not found: {url}")
+            raise PageNotFound(f"page not found: {url}")
         try:
             self.web_cache.store(url, content, client_name=f"parts-direct-{self.config_name}")
         except Exception as ex:  # noqa: BLE001
@@ -627,20 +681,40 @@ class UpdaterV2:
                 images[name] = {"url": full, "alt": alt, "saved": False}
                 self.images.submit(name, full)  # downloads in the background while the crawl goes on
 
-        page = self.get_page(t.page_url)
+        on_site = _on_site(t.page_url, self.base_url)
+        if on_site != t.page_url:
+            print(f"  queued on another domain; using {on_site}", flush=True)
+            t.page_url = on_site  # the car row is written with the URL actually scraped
+        try:
+            page = self.get_page(t.page_url)
+        except PageNotFound as ex:
+            raise VehicleGone(str(ex)) from ex
         # Before the moved check: the aftermarket redirect also changes the path (…/categories?brandType=…).
         if "brandtype=aftermarket" in urlparse(self.last_final_url).query.lower():
             raise NotOem()
-        if _path(self.last_final_url) != _path(t.page_url):
+        final, wanted = _path(self.last_final_url), _path(t.page_url)
+        if final != wanted:
+            if final and wanted.startswith(final + "--"):  # /v-2023-volvo-xc40--b4-… → /v-2023-volvo-xc40
+                raise VehicleGone(f"redirected to its model page {self.last_final_url}")
             raise VehicleMoved(f"redirected to {self.last_final_url}")
         categories = self.parser.parse_cached_page(page, PageType.CATEGORIES)
         if not categories:
             raise NoCatalog()
 
-        diagrams, part_urls = [], {}
+        diagrams, part_urls, dead = [], {}, []
         for cat in categories:
             self._check_deadline()
-            src = self.get_page(cat["url"])  # a failed category page fails the whole vehicle
+            try:
+                src = self.get_page(cat["url"])  # any other failed category page fails the whole vehicle
+            except PageNotFound:
+                # The site links categories that don't exist: every 2026 Silverado 1500 lists a dead
+                # electrical--fuse-relay next to the working electrical--fuse-and-relay (2026-12). One dead
+                # link used to fail the vehicle after ~17 min of fetching; five such ended every GM run.
+                dead.append(cat["url"])
+                if len(dead) > MAX_DEAD_CATEGORY_SHARE * len(categories):
+                    raise PageNotFound(f"{len(dead)} of {len(categories)} category pages not found; "
+                                       f"last: {cat['url']}")
+                continue
             diag, plist = self.parser.parse_cached_page(
                 src, PageType.DIAGRAMS, {"base_car_url": t.page_url, "category_page_url": cat["url"]})
             for d in diag["diagrams"]:
@@ -649,6 +723,9 @@ class UpdaterV2:
             for pn, url in plist.items():
                 part_urls.setdefault(pn, canonical_part_url(url))
 
+        if dead:
+            print(f"  skipped {len(dead)} dead category link(s): "
+                  + ", ".join(_path(u).rsplit("/", 1)[-1] for u in dead), flush=True)
         known = self._known_parts(t.manufacturer_id, list(part_urls))
         todo = [pn for pn, url in part_urls.items() if known.get(pn) != url]
         print(f"  {len(part_urls)} parts: {len(part_urls) - len(todo)} already stored, {len(todo)} pages to fetch", flush=True)
@@ -771,7 +848,7 @@ class UpdaterV2:
             return self.stats
 
         from playwright.sync_api import sync_playwright
-        consecutive_failures = 0
+        streaks = FailureStreaks()
         self.images = ImageQueue(self.save_image, IMAGE_WORKERS)
         stopped = False
         # Started by hand rather than as a context manager: once the remote browser is gone (the VPN proxy
@@ -815,7 +892,7 @@ class UpdaterV2:
                     self.stats.cars_created += ws.car_created
                     self.stats.parts_new += ws.parts_new
                     self.stats.parts_updated += ws.parts_updated
-                    consecutive_failures = 0
+                    streaks.ok()
                     print(f"  done: car {ws.car_id} {'(new)' if ws.car_created else ''} parts={ws.car_parts} "
                           f"diagrams={ws.diagrams} new_parts={ws.parts_new} | images queued={self.images.pending()} "
                           f"late-saved={late}", flush=True)
@@ -839,7 +916,7 @@ class UpdaterV2:
                         q.mark_no_catalog(cur, t.id)
                     conn.commit()
                     self.stats.no_catalog += 1
-                    consecutive_failures = 0
+                    streaks.ok()
                     print("  not sold by this site (aftermarket only)" if isinstance(ex, NotOem) else "  no catalogue")
                 except (SiteUnavailableError, InternetDownError, vpn.VpnUnavailable) as ex:
                     conn.rollback()
@@ -873,10 +950,10 @@ class UpdaterV2:
                         q.mark_failed(cur, t.id, f"{type(ex).__name__}: {ex}")
                     conn.commit()
                     self.stats.failed += 1
-                    consecutive_failures += 1
                     print(f"  failed: {type(ex).__name__}: {ex}")
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                        raise RunStopped(65, f"{consecutive_failures} vehicles failed in a row; last: {ex}")
+                    stop = streaks.record(ex)
+                    if stop:
+                        raise RunStopped(65, stop)
                 pause = random.uniform(*self.spacing_s)
                 time.sleep(pause)
             # Let queued images finish (within the deadline) and record them.
