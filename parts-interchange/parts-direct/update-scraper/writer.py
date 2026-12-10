@@ -50,6 +50,34 @@ def clean_title(title: str, part_num: str) -> str:
         return title
 
 
+# Column limits (parts_interchange_common 0.3.0). A value over one fails the whole car's write, and the
+# same part sits on every trim of a model, claimed back to back: one long URL would fail them all, every
+# retry. Text is cut to fit; an over-long key (part number, image name) drops that one row instead.
+PART_NUMBER_MAX = 200
+IMAGE_NAME_MAX = 100
+URL_MAX = 500          # part.url, image.url
+TEXT_MAX = 500         # image.alt_text, part_images.part_image_text
+NAME_MAX = 120         # category / subcategory names, image.bucket_path
+PAGE_URL_MAX = 1000    # car.base_url, diagram.base_car_url / category_url
+
+
+def cut(v, n: int):
+    return v[:n] if isinstance(v, str) else v
+
+
+def as_number(v) -> Optional[float]:
+    """msrp for the Float column: a number, or a price string ("1,234.50", "$12.00"); anything else is
+    dropped rather than failing the car's write."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v).replace("$", "").replace(",", "").strip())
+    except ValueError:
+        return None
+
+
 def as_text(v):
     """The loader wrote values through csv.writer, i.e. str() of non-strings; keep that shape."""
     if v is None or isinstance(v, str):
@@ -140,6 +168,7 @@ def resolve_vehicle(cur, t: Target) -> tuple[int, int, int, Optional[int], Optio
 def category_ids(cur, main: Optional[str], sub: Optional[str]) -> tuple[Optional[int], Optional[int]]:
     if not main:
         return None, None
+    main, sub = cut(main, NAME_MAX), cut(sub, NAME_MAX)
     cur.execute("INSERT INTO category (name) VALUES (%s) ON CONFLICT (name) DO NOTHING", (main,))
     cat_id = _one(cur, "SELECT id FROM category WHERE name = %s", (main,))
     if not sub:
@@ -171,18 +200,23 @@ def write_vehicle(conn, config_name: str, t: Target, v: ScrapedVehicle) -> Write
               DO UPDATE SET base_url = COALESCE(EXCLUDED.base_url, car.base_url)
             RETURNING id, (xmax = 0)
             """,
-            (year_id, make_id, model_id, trim_id, engine_id, mfr, t.page_url),
+            (year_id, make_id, model_id, trim_id, engine_id, mfr, cut(t.page_url, PAGE_URL_MAX)),
         )
         st.car_id, st.car_created = cur.fetchone()
 
         # 2. images (diagram and part images collected during the crawl)
         image_ids: dict[str, int] = {}
-        if v.images:
-            rows = [
-                (name, f"{config_name}/images/{name}", meta.get("url"), meta.get("alt"),
-                 bool(meta.get("saved", False)), bool(meta.get("uploaded", False)), meta.get("content_hash"), mfr)
-                for name, meta in v.images.items()
-            ]
+        long_names = [n for n in v.images if len(n) > IMAGE_NAME_MAX]
+        if long_names:
+            print(f"  {len(long_names)} image(s) with names over {IMAGE_NAME_MAX} characters not recorded: "
+                  f"{long_names[0][:60]}…", flush=True)
+        rows = [
+            (name, cut(f"{config_name}/images/{name}", NAME_MAX), cut(meta.get("url"), URL_MAX),
+             cut(meta.get("alt"), TEXT_MAX), bool(meta.get("saved", False)), bool(meta.get("uploaded", False)),
+             meta.get("content_hash"), mfr)
+            for name, meta in v.images.items() if len(name) <= IMAGE_NAME_MAX
+        ]
+        if rows:
             got = execute_values(
                 cur,
                 """
@@ -203,21 +237,24 @@ def write_vehicle(conn, config_name: str, t: Target, v: ScrapedVehicle) -> Write
 
         # 3. parts — every part number on the car; a part page that failed still needs a row to link
         part_ids: dict[str, int] = {}
-        numbers = list(dict.fromkeys(v.part_numbers))
+        numbers = [pn for pn in dict.fromkeys(v.part_numbers) if len(pn) <= PART_NUMBER_MAX]
+        if len(numbers) < len(set(v.part_numbers)):
+            print(f"  {len(set(v.part_numbers)) - len(numbers)} part number(s) over {PART_NUMBER_MAX} characters "
+                  "not recorded", flush=True)
         if numbers:
             full, minimal = [], []
             for pn in numbers:
                 d = v.parts.get(pn)
                 if d and not d.get("skipped"):
                     full.append((
-                        d.get("url"), pn, mfr, (clean_title(d.get("title", "") or "", pn) or "")[:200],
+                        cut(d.get("url"), URL_MAX), pn, mfr, (clean_title(d.get("title", "") or "", pn) or "")[:200],
                         as_text(d.get("also_known_as")), strip_html(d.get("description")),
-                        as_text(d.get("positions")), as_text(d.get("notes")), d.get("msrp"),
+                        as_text(d.get("positions")), as_text(d.get("notes")), as_number(d.get("msrp")),
                         as_text(d.get("applications")), d.get("is_hazmat"),
                         as_text(d.get("superseded_part_numbers")),
                     ))
                 else:
-                    minimal.append(((d or {}).get("url"), pn, mfr))
+                    minimal.append((cut((d or {}).get("url"), URL_MAX), pn, mfr))
             if full:
                 got = execute_values(
                     cur,
@@ -267,7 +304,7 @@ def write_vehicle(conn, config_name: str, t: Target, v: ScrapedVehicle) -> Write
                         name = (obj or {}).get("url", "").split("/")[-1] if obj else ""
                         if not name or name in seen or name not in image_ids:
                             continue
-                        pi_rows.append((pid, image_ids[name], entry.get("caption")))
+                        pi_rows.append((pid, image_ids[name], cut(entry.get("caption"), TEXT_MAX)))
                         seen.add(name)
             if pi_rows:
                 execute_values(
@@ -307,7 +344,7 @@ def write_vehicle(conn, config_name: str, t: Target, v: ScrapedVehicle) -> Write
                     "INSERT INTO diagram (image_id, category_id, sub_category_id, base_car_url, category_url) "
                     "VALUES (%s, %s, %s, %s, %s) RETURNING id",
                     (image_ids.get(img) if img else None, cat_id, sub_id,
-                     diag.get("base_car_url"), diag.get("category_link")),
+                     cut(diag.get("base_car_url"), PAGE_URL_MAX), cut(diag.get("category_link"), PAGE_URL_MAX)),
                 )
                 diag_id = cur.fetchone()[0]
                 cur.execute("INSERT INTO car_diagrams (car_id, diagram_id) VALUES (%s, %s)", (st.car_id, diag_id))

@@ -80,7 +80,7 @@ def test_aftermarket_redirect_is_not_oem_not_a_failure():
     u = bare_updater(base_url="https://www.moparpartsproonline.com")
     url = "https://www.moparpartsproonline.com/v-2027-buick-envision--avenir--2-0l-l4-gas"
 
-    def get_page(_url):
+    def get_page(_url, **_kw):
         u.last_final_url = url + "/categories?brandType=aftermarket"
         return "<html></html>"
     u.get_page = get_page
@@ -378,7 +378,7 @@ def test_crawl_stops_mid_vehicle_at_the_deadline():
     u.deadline = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
     fetched = []
 
-    def get_page(page_url):
+    def get_page(page_url, **_kw):
         fetched.append(page_url)
         u.last_final_url = page_url
         if len(fetched) == 2:  # the vehicle has started; the clock runs out

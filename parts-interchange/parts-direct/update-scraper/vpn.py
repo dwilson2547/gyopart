@@ -14,7 +14,10 @@ import time
 
 import requests
 
-IP_URL = "https://api.ipify.org"
+# Services that echo the caller's IPv4 address, tried in turn: one being down must not stop every site at
+# once (a run stopped on "no exit IP through … api.ipify.org" 2026-11). IPv4-only, and each pair of probes
+# (through the proxy, then direct) uses the same service, so a v4/v6 mismatch can't pass a leak as an exit.
+IP_URLS = ("https://api.ipify.org", "https://checkip.amazonaws.com", "https://ipv4.icanhazip.com")
 CHECK_EVERY = 50
 # The VPN exit rotates about every 20 minutes and the proxy is unreachable for 30 s to 1 min while it
 # does (user, 2026-10-25). Each rotation stopped the run it hit (GM, Honda, Mazda on 2026-10-24); a drop
@@ -31,8 +34,8 @@ def proxy_url() -> str | None:
     return os.environ.get("VPN_PROXY_URL") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
 
 
-def _ip(session: requests.Session, proxies: dict | None, timeout: float) -> str:
-    resp = session.get(IP_URL, proxies=proxies, timeout=timeout)
+def _ip(session: requests.Session, url: str, proxies: dict | None, timeout: float) -> str:
+    resp = session.get(url, proxies=proxies, timeout=timeout)
     resp.raise_for_status()
     return str(ipaddress.ip_address(resp.text.strip()))
 
@@ -42,19 +45,24 @@ def check(timeout: float = 20.0) -> str:
     proxy = proxy_url()
     if not proxy:
         raise VpnUnavailable("no VPN proxy configured (VPN_PROXY_URL / HTTPS_PROXY)")
+    errors = []
     with requests.Session() as s:
         s.trust_env = False  # the direct probe must not pick up HTTPS_PROXY
-        try:
-            exit_ip = _ip(s, {"http": proxy, "https": proxy}, timeout)
-        except (requests.RequestException, ValueError) as exc:
-            raise VpnUnavailable(f"no exit IP through {proxy}: {exc}") from exc
-        try:
-            home_ip = _ip(s, None, timeout)
-        except (requests.RequestException, ValueError) as exc:
-            raise VpnUnavailable(f"can't read the direct IP to compare: {exc}") from exc
-    if exit_ip == home_ip:
-        raise VpnUnavailable(f"traffic through the proxy leaves on the home IP {home_ip}")
-    return exit_ip
+        for url in IP_URLS:
+            try:
+                exit_ip = _ip(s, url, {"http": proxy, "https": proxy}, timeout)
+            except (requests.RequestException, ValueError) as exc:
+                errors.append(f"{url} through the proxy: {exc}")
+                continue
+            try:
+                home_ip = _ip(s, url, None, timeout)
+            except (requests.RequestException, ValueError) as exc:
+                errors.append(f"{url} direct: {exc}")
+                continue
+            if exit_ip == home_ip:
+                raise VpnUnavailable(f"traffic through the proxy leaves on the home IP {home_ip}")
+            return exit_ip
+    raise VpnUnavailable(f"no exit IP through {proxy}: " + "; ".join(errors)[:600])
 
 
 def wait_until_up(max_wait_s: float = RECOVER_WAIT_S, poll_s: float = RECOVER_POLL_S) -> str:

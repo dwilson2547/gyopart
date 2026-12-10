@@ -199,13 +199,14 @@ class Discovery:
                                                              engine["url"])
                                 # One vehicle whose lookups can't be created must not end the pass: a
                                 # trim name already stored under another slug ("Empower+", uq_trim_name)
-                                # stopped every Nissan discovery at 2026 (2026-10-13).
+                                # stopped every Nissan discovery at 2026 (2026-10-13). A name or slug over
+                                # its column's 120 characters (DataError) would stop it the same way.
                                 cur.execute("SAVEPOINT vehicle")
                                 try:
                                     self.lookups.ensure(cur, str(year), make, model, trim, engine)
                                     is_new = q.upsert_discovered(cur, self.mfr_id, str(year), make["url"],
                                                                  model["url"], trim["url"], engine["url"], url)
-                                except psycopg2.IntegrityError as ex:
+                                except (psycopg2.IntegrityError, psycopg2.DataError) as ex:
                                     cur.execute("ROLLBACK TO SAVEPOINT vehicle")
                                     self.skipped += 1
                                     print(f"discovery: skipped {url}: {str(ex).splitlines()[-1].strip()}", flush=True)

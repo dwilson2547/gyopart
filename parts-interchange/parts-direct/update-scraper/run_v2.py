@@ -2,7 +2,7 @@
 
   python run_v2.py --config fiat [--max-vehicles N] [--max-minutes M] [--refresh-after-days 180]
                    [--discovery auto|force|skip] [--discovery-interval-days 90] [--discovery-years 7]
-                   [--no-refresh]
+                   [--no-refresh] [--recheck-days 30] [--recheck-years 2]
 
 Exit codes: 0 stopped normally (deadline / queue empty / limit) · 75 transient (site unavailable, VPN
 down) · 65 blocked or repeatedly failing · 1 unexpected. The result payload goes to the pod's
@@ -83,6 +83,10 @@ def main() -> int:
                     help="model years discovery lists, counting back from the current one")
     ap.add_argument("--discovery", choices=("auto", "force", "skip"), default=params.get("discovery", "auto"),
                     help="list the site's vehicles first: when due (90 days), always, or never")
+    ap.add_argument("--recheck-days", type=int, default=int(params.get("recheck_days", 30)),
+                    help="look again at empty vehicles of the newest model years after this many days (0: never)")
+    ap.add_argument("--recheck-years", type=int, default=int(params.get("recheck_years", 2)),
+                    help="how many of the site's newest model years are rechecked")
     args = ap.parse_args(normalise_args(sys.argv[1:]))
     if not args.config:
         ap.error("--config (or SCRAPE_PARAMS config) is required")
@@ -98,6 +102,8 @@ def main() -> int:
         discovery=args.discovery,
         discovery_interval_days=args.discovery_interval_days,
         discovery_years=args.discovery_years,
+        recheck_days=args.recheck_days or None,
+        recheck_years=args.recheck_years,
     )
     try:
         stats = updater.run()

@@ -36,7 +36,7 @@ def updater(known):
     u.fetched = []
     asked = []
 
-    def get_page(url):
+    def get_page(url, **_kw):
         u.fetched.append(url)
         u.last_final_url = url
         return "html"
