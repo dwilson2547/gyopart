@@ -63,6 +63,19 @@ Tests: `update-scraper/tests/test_dead_links.py`. Design: `update-scraper/docs/d
   using https://www.mazdapartdirect.com/…"), ended as `VehicleGone` (redirect to `/v-mazda-mx-30-ev`), and
   the run went on to the 2024 Mazda 3.
 
+## Follow-up: stale slugs filed as "no catalogue" (found 2026-12-10)
+
+A stale trim/engine slug doesn't always redirect: some sites serve the model's "Trims & Engines" picker
+at the vehicle's own URL, with `link[rel=canonical]` pointing at the model page (✅ Subaru
+`/v-2023-subaru-solterra--limited--battery-ev-ev-bev`, Infiniti 2022 Q50, read from webcache). That page
+has no category list, so the updater recorded it as `no_catalog`, which with refresh off is final. A
+real vehicle with nothing to sell keeps its category sidebar (accessories only) and has no canonical link
+(✅ GM 2027 Enclave Avenir). The updater now tells the three apart (`_no_categories`: trims page → gone,
+sidebar → no catalogue, neither → unrecognised page, a failure), and rows that redirect or 404 are a
+final `gone` status that discovery reopens if it lists the vehicle again. Existing misfiled rows of older
+years are left alone: discovery queued each new slug as its own row; misfiled rows in the newest two model
+years are read again by the 30-day recheck. Commits `f45654c`, `ee1d9b6` (dev branch); design §3.4, §3.6.
+
 ## Lessons
 
 - A stop rule counting "N failures in a row" needs to know what a failure is: a row the site dropped
