@@ -25,6 +25,8 @@ Replace the JSON state files with database writes and a work queue; add outage h
   office hours come back only if blocks show up. The night window also kept runs out of the sites'
   maintenance (2024: Mopar 00:12–04:53 local); v2 stops on a maintenance page without caching it and the
   operator retries (exit 75), so the cost is night-time TempFail runs, never bad data. Watch for those.
+  ✅ 2026-12-10 (user): concurrency 5, each run on its own VPN exit from scrape-job-manager's ProxyPool
+  `vpn` (§3.8); operator `maxConcurrentRuns` 10.
   8h × ~18 sites with a backlog exceeds 4 × 24h, so the pool runs OverCommitted (~12 sites a day, the rest
   first the next day) until 12 or fewer sites have work.
 - Jobs (smoke-tested 2026-10-11: homepage through Cloudflare, a vehicle's categories, a category's parts):
@@ -288,10 +290,10 @@ at the gyopart root):
   contract; result payload `{"items": vehicles_scraped, "new": …, "updated": …}`.
 - **Several manufacturers at once** (✅ user ran 3–5 parts-direct scrapers concurrently in the past,
   each slow): every manufacturer is its own site, so the parts-direct `Scraper` gets
-  `policy.concurrency: 4` (✅ prod) — up to four manufacturer jobs in parallel, one session per site.
-  Per-site pacing stays with request-auth's per-domain permits. The operator's global
-  `maxConcurrentRuns` is 6 in prod (✅). Runs are capped at 3h so four slots rotate through every site
-  with work inside the 17h window.
+  `policy.concurrency: 5` (✅ prod since 2026-12-10; 4 before) — up to five manufacturer jobs in
+  parallel, one session per site, each through its own VPN exit (§3.8). Per-site pacing stays with
+  request-auth's per-domain permits. The operator's global `maxConcurrentRuns` is 10 in prod (✅,
+  shared with the junkyard scrapers). Runs are capped at 8h, round the clock (§0).
 - `health.minItems: 0` — a run that only refreshed nothing because the site was down exits 75 instead,
   so zero items on exit 0 means "queue empty", which is fine.
 - Browser (⬜ planned, branch `browserless-sidecar`; deploy 2026-10-13 off-hours): a browserless 2.57
@@ -308,11 +310,21 @@ at the gyopart root):
 
 ### 3.8 Network: all site traffic through the VPN
 
-✅ user requirement, 2026-10-11. The cluster's VPN is an HTTP proxy, Service
-`nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118` (✅ `infra/cluster-config/vpn/deployment.yml`,
-one replica — every concurrent job shares one exit IP).
+✅ user requirement, 2026-10-11. The cluster's VPN exits are HTTP proxies in namespace `vpn`, and the
+scraper reads the one to use from `VPN_PROXY_URL`.
 
-- **Browser:** Playwright `launch(proxy={"server": "http://nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118"})`.
+✅ Since 2026-12-10 each run gets its own: the `parts-direct` Scraper names scrape-job-manager's
+ProxyPool `vpn` (`proxy: {pool: vpn, env: [VPN_PROXY_URL]}`), and the operator writes one proxy's URL
+into `VPN_PROXY_URL` per attempt, the least busy one with room. The pool
+(`infra/cluster-config/vpn/proxypool.yml`) is the four NordVPN proxies
+`nordvpn-proxy-N.nordvpn-proxy.vpn.svc.cluster.local:8118` (each with its own share of US cities) and
+the MEGA VPN proxy, at most 2 runs per proxy (MEGA 1), counted with dev runs. A run keeps its proxy for
+the whole attempt; nothing load-balances across exits, because Cloudflare's clearance cookie is tied to
+the exit IP. The run's proxy is in `SCRAPE_PROXY` and in scrape-job-manager's run history. Before that,
+every concurrent job shared one exit (`nordvpn-proxy-entrypoint`, still the value in the Scraper's own
+env, which the pool overrides).
+
+- **Browser:** Playwright `launch(proxy={"server": VPN_PROXY_URL})`.
   With browserless over CDP the proxy is a browser launch flag instead, so a bundled Chromium is the
   simpler fit (resolves the §3.7 browser question in its favour).
 - **`requests` calls** (✅ image downloads in `save_image`, the tree builder's picker AJAX): through
@@ -324,8 +336,9 @@ one replica — every concurrent job shares one exit IP).
   run also checks positively: the exit IP through the proxy must be a real IP and differ from the
   direct (home) IP; repeated every 50 vehicles, and the run exits 75 if it fails. (NordVPN's
   `vpn/check/full` endpoint now only answers `{"status": "deprecated"}`, ✅ 2026-10-11.)
-- **Exit rotation:** the proxy moves to a different server every 20 min (`ROTATE_CRON`, nordvpn-proxy
-  `e02dd66`), picked from NordVPN's top 20 recommendations; a reconnect took about 5 s (✅ 56 rotations,
+- **Exit rotation:** each proxy moves to a different server every 20 min (`ROTATE_CRON`, nordvpn-proxy
+  `e02dd66`); since 2026-12-10 a Nord proxy picks a random US city in its share, other than the last
+  (`CITIES`, nordvpn-proxy `096ff13`; NordVPN's top 20 recommendations before were all one city); a reconnect took about 5 s (✅ 56 rotations,
   2026-10-29/30). Before that the exit changed only when the tunnel died, and one IP lasted days until
   Cloudflare banned it (`docs/issues/2026_10_29_parts_direct_cloudflare_ban_one_vpn_exit.md`). A proxy error mid-run, or a failed check, polls the check every 15 s for
   up to 3 min and retries the page; only a proxy still down after that exits 75. The homepage at session
