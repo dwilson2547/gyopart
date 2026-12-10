@@ -119,7 +119,8 @@ def anything_due(counts: dict) -> bool:
 
 
 def mark_no_catalog(cur, target_id: int) -> None:
-    """A real page with no categories: nothing to sell for this vehicle. Re-checked on refresh."""
+    """A real page with no categories: nothing to sell for this vehicle. Read again on refresh, and in the
+    newest model years every RECHECK_DAYS even with refresh off (_RECHECK)."""
     cur.execute(
         "UPDATE scrape_target SET status = 'no_catalog', last_scraped_at = now() AT TIME ZONE 'utc', "
         "attempts = 0, last_error = NULL, next_attempt_at = NULL WHERE id = %s",
