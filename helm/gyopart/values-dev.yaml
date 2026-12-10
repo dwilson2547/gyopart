@@ -49,12 +49,9 @@ scraping:
 
   pools:
     # Parts catalogue updater (parts-interchange/parts-direct/update-scraper/docs/design-v2.md): each
-    # manufacturer job runs once a day and works its queue until SCRAPE_DEADLINE (end of these hours).
+    # manufacturer job runs once a day and works its queue until SCRAPE_DEADLINE. Round the clock like prod.
     parts-direct:
       every: 1d
-      activeHours:
-        tz: America/New_York
-        hours: "06:00-23:00"
     junkyard-inventory:
       every: 1w
       activeHours:

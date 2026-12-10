@@ -34,12 +34,10 @@ scraping:
   pools:
     # Parts catalogue updater (parts-interchange/parts-direct/update-scraper/docs/design-v2.md). Daily,
     # but a run with nothing to do exits before touching the site: in practice each site is visited for
-    # monthly discovery (new vehicles) and while it has a backlog.
+    # monthly discovery (new vehicles) and while it has a backlog. Round the clock since 2026-12-10 (user:
+    # the traffic is proxied, so no office hours unless blocks show up; the 2024 scrape ran 24/7).
     parts-direct:
       every: 1d
-      activeHours:
-        tz: America/New_York
-        hours: "06:00-23:00"
     # Yards whose whole inventory is one cheap request: daily, so a car shows up the day after it
     # lands (US Auto Supply's feed refreshes around 01:30).
     junkyard-daily:
@@ -66,14 +64,15 @@ scraping:
       suspendAfter: 3
 
   scrapers:
-    # One image for every manufacturer site, one job per site. Runs are capped at 3h (SCRAPE_DEADLINE
-    # lands ~10 min before) so 4 at a time rotate through every site with work in the 17h window.
+    # One image for every manufacturer site, one job per site. Runs are capped at 5h (SCRAPE_DEADLINE
+    # lands ~10 min before): 4 at a time × 24h = 96 run-hours a day, enough for the ~18 sites with a
+    # backlog (2026-12-10; was 3h in a 17h window, which left ~23 run-hours a day unused).
     # Browser: its own browserless sidecar (headed, scraping.browserSidecar); site traffic goes through the VPN proxy.
     parts-direct:
       image: dwilson2547/gyopart-scraper-parts-direct@sha256:3e9ee23470fce076f3fa636b02fc8a5e8079e657b27888e839d8a04d4caf5f33
       database: parts-interchange
       browserSidecar: true
-      timeout: 3h
+      timeout: 5h
       health: {minItems: 0, maxDropPct: 100}
       policy:
         concurrency: 4
