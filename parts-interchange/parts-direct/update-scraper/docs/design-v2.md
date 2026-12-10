@@ -21,10 +21,12 @@ Replace the JSON state files with database writes and a work queue; add outage h
   Mopar 3,493 `pending`, 2,296 `no_catalog`). Image CDN pools registered in prod request-auth (§3.8b).
 - Pool `parts-direct`: daily, 06:00–23:00 America/New_York. Scraper `parts-direct`: timeout 3h
   (SCRAPE_DEADLINE ≈ 2h50m in), concurrency 4; operator `maxConcurrentRuns` 6 (prod).
-  ✅ 2026-12-10 (user): round the clock, timeout 5h, concurrency still 4 — the traffic is proxied, and
+  ✅ 2026-12-10 (user): round the clock, timeout 8h, concurrency still 4 — the traffic is proxied, and
   office hours come back only if blocks show up. The night window also kept runs out of the sites'
   maintenance (2024: Mopar 00:12–04:53 local); v2 stops on a maintenance page without caching it and the
   operator retries (exit 75), so the cost is night-time TempFail runs, never bad data. Watch for those.
+  8h × ~18 sites with a backlog exceeds 4 × 24h, so the pool runs OverCommitted (~12 sites a day, the rest
+  first the next day) until 12 or fewer sites have work.
 - Jobs (smoke-tested 2026-10-11: homepage through Cloudflare, a vehicle's categories, a category's parts):
 
 | Site config | Job params | Notes |

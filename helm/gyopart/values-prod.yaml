@@ -64,15 +64,16 @@ scraping:
       suspendAfter: 3
 
   scrapers:
-    # One image for every manufacturer site, one job per site. Runs are capped at 5h (SCRAPE_DEADLINE
-    # lands ~10 min before): 4 at a time × 24h = 96 run-hours a day, enough for the ~18 sites with a
-    # backlog (2026-12-10; was 3h in a 17h window, which left ~23 run-hours a day unused).
+    # One image for every manufacturer site, one job per site. Runs are capped at 8h (user, 2026-12-10;
+    # SCRAPE_DEADLINE lands ~10 min before). 4 at a time × 24h = 96 run-hours a day, fewer than 8h × the
+    # ~18 sites with a backlog, so the pool is OverCommitted: ~12 sites run a day and the rest go first the
+    # next day (operator catch-up). It fits again once 12 or fewer sites have work. Was 3h in a 17h window.
     # Browser: its own browserless sidecar (headed, scraping.browserSidecar); site traffic goes through the VPN proxy.
     parts-direct:
       image: dwilson2547/gyopart-scraper-parts-direct@sha256:3e9ee23470fce076f3fa636b02fc8a5e8079e657b27888e839d8a04d4caf5f33
       database: parts-interchange
       browserSidecar: true
-      timeout: 5h
+      timeout: 8h
       health: {minItems: 0, maxDropPct: 100}
       policy:
         concurrency: 4
