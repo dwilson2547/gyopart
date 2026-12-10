@@ -126,7 +126,7 @@ vehicle can be known before it has data:
 | `id`, `manufacturer_id` | |
 | `year`, `make`, `model`, `trim`, `engine` | the site's select values (what the picker returned) |
 | `page_url` | where to scrape it on the current site |
-| `status` | `pending` · `done` · `no_catalog` · `failed` |
+| `status` | `pending` · `done` · `no_catalog` · `failed` · `gone` (since 2026-12-10, §3.6) |
 | `car_id` → `car.id` | set once a car row exists |
 | `last_scraped_at`, `attempts`, `last_error` | |
 | unique `(manufacturer_id, year, make, model, trim, engine)` | |
@@ -154,9 +154,14 @@ One run = one browser session working the queue until a time budget is spent:
 2. **Discovery**, at most once per `discovery_interval` (✅ 90 days per manufacturer, user 2026-10-11 —
    the vehicle list rarely changes): run the
    tree builder for `years_to_refresh` recent years and insert unknown vehicles as `pending`.
-3. **Claim targets** in order: `pending`, then `failed` with backoff, then `done` older than
-   `refresh_after` (180 days) when refresh is on. ✅ Refresh is off for every site since 2026-12-10
-   (user: fill the dataset, don't re-scrape what's stored); Mopar was the last with it on.
+3. **Claim targets** in order: `pending`, then `failed` with backoff, then **recheck**, then `done` older
+   than `refresh_after` (180 days) when refresh is on. ✅ Refresh is off for every site since 2026-12-10
+   (user: fill the dataset, don't re-scrape what's stored); Mopar was the last with it on. Recheck runs
+   with refresh off too: the site's newest two model years fill in over months (user, 2026-12-10), so
+   their empty vehicles (`no_catalog`, or `done` with no parts) are claimed again once their last scrape
+   is older than `recheck_days` (30, chosen when built; ScrapeJob params `recheck_days`, `recheck_years`),
+   and their vehicle and category pages are read again from the site rather than from webcache once
+   older than that. `gone` rows are never claimed.
 4. **Scrape one vehicle** with the existing per-car crawl (categories → diagrams → parts, through
    webcache/imgcache), collecting everything in memory. **A part's page is read at most once:** part
    numbers this manufacturer already has with a title are linked without reading their page, matched on
@@ -189,19 +194,29 @@ written to webcache, and a webcache hit that fails validation is deleted (alread
 
 | Condition | Action | Exit |
 |---|---|---|
-| maintenance page, Cloudflare challenge that doesn't clear | stop the run at once; the in-flight vehicle stays `pending` | 75 (operator retries later) |
-| one page times out or answers 5xx | retry after 30 s and 2 min, then skip it: a part is recorded `skipped`, a category/vehicle page fails that vehicle; continue | — |
-| 5 pages in a row still failing that way | stop the run; the in-flight vehicle stays `pending` | 75 |
-| 403 / 429 | stop the run | 65 (blocked: no quick retry; counts toward suspension) |
+| maintenance page or a Cloudflare challenge that doesn't clear, a 403 / 429, or a redirect to another domain, on one vehicle's pages | **site check** (below): the site reads normally → that vehicle `failed`, continue; it doesn't → stop, the vehicle stays `pending` | 75 unavailable, 65 blocked / moved / changed |
+| the same at session start, or the VPN down | stop the run | 75 (65 blocked / moved) |
+| one page times out, answers 5xx or a `net::ERR_*` (since 2026-12-10) | retry after 30 s and 2 min, then skip it: a part is recorded `skipped`, a category/vehicle page fails that vehicle; continue | — |
+| 5 pages in a row still failing that way | as a challenge on one vehicle: site check | 75 |
 | a category page answers 404 / "Page Not Found" (a dead link the site lists) | skip that category; more than 10% of a vehicle's categories dead fails the vehicle (2026-12-10) | — |
-| one vehicle's page fails to parse | target `failed` + `last_error`; continue | — |
-| a vehicle's page is gone: 404 / "Page Not Found", or a redirect to its own model page | target `failed` (`VehicleGone`); counted on its own streak | — |
-| 5 consecutive vehicle failures (gone vehicles not counted) | stop the run | 65 |
-| 25 consecutive gone vehicles: the site itself changed | stop the run | 65 |
+| one vehicle's page fails to parse; a vehicle page without a category list; every category page of a vehicle unreadable (no category name) | target `failed` + `last_error`; continue | — |
+| a vehicle's page is gone or leads elsewhere on the site (§3.6) | target `gone`; continue | — |
+| a real page with no categories, the sidebar still there (accessories only) | target `no_catalog`; continue | — |
+| streaks since the last vehicle written with parts: 5 failed, 25 gone, 10 empty (`no_catalog` or written without parts) | site check: reads normally → continue, that streak's limit doubles; it doesn't → stop, and the streak's `gone` / empty rows go back to `pending` | 65 (75 if the site is unavailable) |
 | `SCRAPE_DEADLINE` reached / queue empty | normal stop | 0 |
 
 This is the rule the 2024 scrape lacked: an outage page cost seconds and a real vehicle hours, so the
 scraper "finished" 3,277 vehicles in under five hours during one maintenance window.
+
+**Site check (2026-12-10).** Is it the site, or the rows? Before a stop caused by one vehicle or a streak,
+the run reads the homepage and the most recently scraped vehicle that has parts, live (never from
+webcache): the vehicle page must stay put and list categories, and one of its first three category pages
+must list parts. Both fine: the trouble is in the rows. Otherwise the run stops, as it always did. At most
+10 checks a run (then it stops as 75). With no vehicle that has parts yet (a new site), it stops as
+before. Until then a vehicle handed back by a stop was claimed first by the next run and stopped it again
+(Mazda's old-domain row: 9 runs in the 30 days to 2026-12-10), and five stale rows in a row ended 12 runs in 30 days.
+The empty streak is the guard for a markup change, which would otherwise read every vehicle as having
+nothing to sell, and with refresh off no `no_catalog` or `done` row is looked at again.
 
 ### 3.5 Writing a vehicle
 
@@ -231,8 +246,9 @@ differing between sites (e.g. trim spelled differently) would create new lookup 
 the cost of a site move, handled when it happens.
 
 Guards (built 2026-10-11, after Audi's redirect was misread as "no catalogue"): a navigation that lands
-on another domain stops the run as broken (exit 65, "site moved"), so the job degrades and emails; a
-vehicle URL that redirects elsewhere on the site fails that vehicle instead of marking it `no_catalog`.
+on another domain stops the run as broken (exit 65, "site moved"; since 2026-12-10 after a site check, so
+one vehicle's off-site redirect fails only that vehicle), so the job degrades and emails; a vehicle URL
+that redirects elsewhere on the site is never `no_catalog` (`gone` since 2026-12-10, below).
 The one exception is a redirect to the same page with `?brandType=aftermarket`: the site sells only
 aftermarket parts for that vehicle (another brand), so it is `no_catalog`, not a failure (2026-10-13).
 Sites seen moved so far: §0.
@@ -243,8 +259,13 @@ at the gyopart root):
 - A queue row on another host is fetched on the config's host (same `/v-…` path), and the car is written
   with that URL. Mazda's 2024 rows kept `www.mazdapartsdirect.com`, whose challenge never clears.
 - A vehicle that redirects to its own model page (`/v-2023-volvo-xc40` or the year picker
-  `/v-mazda-mx-30-ev`), or answers "Page Not Found", is `VehicleGone`: failed, but on a 25-in-a-row
-  streak of its own, so a batch of renamed slugs no longer ends every run at five.
+  `/v-mazda-mx-30-ev`), or anywhere else on the site (Mercedes' renamed trims lead to the new trim's page),
+  or answers "Page Not Found", or shows the model's "Trims & Engines" picker at its own URL (canonical
+  link = the model page: Subaru's 2023 Solterra and Infiniti's 2022 Q50 under old engine slugs, recorded
+  as `no_catalog` until 2026-12-10) is **`gone`**: never claimed again, and back to `pending` if discovery
+  lists that same vehicle again. Until 2026-12-10 these were `failed` and came back every 7 days, back to
+  back. A real vehicle with nothing to sell is told apart by its category sidebar (accessories only) and
+  having no canonical link (✅ GM 2027 Enclave, Audi 2026 Q5 pages, 2026-12-10).
 
 ### 3.7 Running under scrape-job-manager
 
@@ -439,9 +460,8 @@ then tuned through request-auth's permit rate for that domain rather than by add
 
 ## 6. Open questions
 
-- Brand-new models start sparse (the 2026 Mini Cooper lists accessories only) and, with refresh off,
-  won't be revisited: refresh current/next model-year vehicles sooner (e.g. 30 days)? ⬜ proposed, not
-  decided.
+- ~~Brand-new models start sparse and, with refresh off, won't be revisited~~ — decided 2026-12-10: the
+  newest two model years' empty vehicles are rechecked (§3.3 step 3).
 - An image sweep job draining `image.saved = false` (images still in flight at a stop, CDN failures, the
   2024 backlog) — agreed for later (user, 2026-10-11).
 - First-run discovery on the big sites (GM, Ford) may need more than one 3h run; it resumes, but
