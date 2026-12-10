@@ -102,7 +102,8 @@ def image_origin_url(url: str) -> Optional[str]:
 def canonical_part_url(url: str) -> str:
     """Part links carry a per-vehicle context query (?c=<base64 of category/vehicle/position>), so one
     part has a different URL on every diagram. The page is the same without it — the 2024 scrape
-    fetched and cached part pages bare — so fetch, cache and compare on the bare URL."""
+    fetched and cached part pages bare — so fetch and cache on the bare URL. Never compare parts by URL:
+    see _known_parts."""
     return url.split("?", 1)[0]
 
 
@@ -319,7 +320,7 @@ class UpdaterV2:
         database_url: str,
         deadline: Optional[datetime] = None,
         refresh_after_days: Optional[int] = 180,  # None = no stale refresh
-        max_cache_age_days: int = 30,
+        max_cache_age_days: Optional[int] = None,  # None: a cached page is used however old
         spacing_s: tuple[float, float] = (20.0, 60.0),
         max_vehicles: Optional[int] = None,
         discovery: str = "auto",  # auto (when due) | force | skip
@@ -332,7 +333,11 @@ class UpdaterV2:
         self.database_url = database_url
         self.deadline = deadline
         self.refresh_after_days = refresh_after_days
-        self.max_cache_age_s = max_cache_age_days * 86400
+        # A page read once is never read live again while webcache holds it, as in the 2024 scrape's
+        # local cache. A 30-day limit made every page of a vehicle cut off at the deadline go live again
+        # once its job had been down for a month (gm: suspended 3 weeks, Nov 2026). Discovery doesn't
+        # read through the cache, so new vehicles are still found.
+        self.max_cache_age_s = None if max_cache_age_days is None else max_cache_age_days * 86400
         self.spacing_s = spacing_s
         self.max_vehicles = max_vehicles
         self.discovery = discovery
@@ -672,17 +677,22 @@ class UpdaterV2:
 
     # ── one vehicle ────────────────────────────────────────────────────────────────────────────
 
-    def _known_parts(self, mfr_id: int, numbers: list[str]) -> dict[str, str]:
-        """part_number -> canonical url for parts already stored with a title (no need to re-fetch)."""
+    def _known_parts(self, mfr_id: int, numbers: list[str]) -> set[str]:
+        """Part numbers already stored with a title for this manufacturer: their page has been read, and
+        a part's page is read at most once. Matched on (manufacturer, part number), the part table's key
+        (uq_part_manufacturer_number) — never on the URL. Comparing URLs re-read ~70% of 260k part pages
+        in Nov-Dec 2026: sites rename parts (Nissan 27510-1PA0B: nissan-dash-control-unit-… became
+        nissan-hvac-temperature-control-panel-…), and moved stores (Audi, Porsche, Acura, Mazda) changed
+        every stored URL's host."""
         if not numbers:
-            return {}
+            return set()
         with psycopg2.connect(self.database_url) as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT part_number, coalesce(url, '') FROM part WHERE manufacturer_id = %s "
+                "SELECT part_number FROM part WHERE manufacturer_id = %s "
                 "AND part_number = ANY(%s) AND coalesce(title, '') <> ''",
                 (mfr_id, numbers),
             )
-            return {pn: canonical_part_url(u) for pn, u in cur.fetchall()}
+            return {pn for (pn,) in cur.fetchall()}
 
     def crawl(self, t: Target) -> ScrapedVehicle:
         images: dict[str, dict] = {}
@@ -740,7 +750,7 @@ class UpdaterV2:
             print(f"  skipped {len(dead)} dead category link(s): "
                   + ", ".join(_path(u).rsplit("/", 1)[-1] for u in dead), flush=True)
         known = self._known_parts(t.manufacturer_id, list(part_urls))
-        todo = [pn for pn, url in part_urls.items() if known.get(pn) != url]
+        todo = [pn for pn in part_urls if pn not in known]
         print(f"  {len(part_urls)} parts: {len(part_urls) - len(todo)} already stored, {len(todo)} pages to fetch", flush=True)
         parts: dict[str, dict] = {}
         t_parts = time.monotonic()
