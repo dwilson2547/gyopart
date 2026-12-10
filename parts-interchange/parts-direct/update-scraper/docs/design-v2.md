@@ -149,7 +149,8 @@ One run = one browser session working the queue until a time budget is spent:
    the vehicle list rarely changes): run the
    tree builder for `years_to_refresh` recent years and insert unknown vehicles as `pending`.
 3. **Claim targets** in order: `pending`, then `failed` with backoff, then `done` older than
-   `refresh_after` (✅ 180 days, user 2026-10-11), oldest first.
+   `refresh_after` (180 days) when refresh is on. ✅ Refresh is off for every site since 2026-12-10
+   (user: fill the dataset, don't re-scrape what's stored); Mopar was the last with it on.
 4. **Scrape one vehicle** with the existing per-car crawl (categories → diagrams → parts, through
    webcache/imgcache), collecting everything in memory. **A part's page is read at most once:** part
    numbers this manufacturer already has with a title are linked without reading their page, matched on
