@@ -334,9 +334,9 @@ class UpdaterV2:
         self.deadline = deadline
         self.refresh_after_days = refresh_after_days
         # A page read once is never read live again while webcache holds it, as in the 2024 scrape's
-        # local cache. A 30-day limit made every page of a vehicle cut off at the deadline go live again
-        # once its job had been down for a month (gm: suspended 3 weeks, Nov 2026). Discovery doesn't
-        # read through the cache, so new vehicles are still found.
+        # local cache. With a 30-day limit, every page of a vehicle cut off at the deadline would go live
+        # again once its job had been down for a month. Discovery doesn't read through the cache, so new
+        # vehicles are still found.
         self.max_cache_age_s = None if max_cache_age_days is None else max_cache_age_days * 86400
         self.spacing_s = spacing_s
         self.max_vehicles = max_vehicles

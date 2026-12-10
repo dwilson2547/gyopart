@@ -34,8 +34,9 @@ URLs, and URLs change:
   from the 2024 scrape carries the old host, so none counted as known.
 
 Second, webcache was read with a 30-day max age, so a page older than that was fetched live again.
-Renamed parts never hit the cache either way (their new URL was never cached); the limit cost
-re-fetches for vehicles cut off at the deadline whose job then stayed down for weeks (gm, Nov 2026).
+Renamed parts never hit the cache either way (their new URL was never cached). The limit would cost
+re-fetches for a vehicle cut off at the deadline whose job then stayed down past 30 days (⚠ unverified:
+not measured in any run).
 
 ## Fix
 
