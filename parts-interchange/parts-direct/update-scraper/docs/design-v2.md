@@ -21,6 +21,12 @@ Replace the JSON state files with database writes and a work queue; add outage h
   Mopar 3,493 `pending`, 2,296 `no_catalog`). Image CDN pools registered in prod request-auth (§3.8b).
 - Pool `parts-direct`: daily, 06:00–23:00 America/New_York. Scraper `parts-direct`: timeout 3h
   (SCRAPE_DEADLINE ≈ 2h50m in), concurrency 4; operator `maxConcurrentRuns` 6 (prod).
+  ✅ 2026-12-10 (user): round the clock, timeout 8h, concurrency still 4 — the traffic is proxied, and
+  office hours come back only if blocks show up. The night window also kept runs out of the sites'
+  maintenance (2024: Mopar 00:12–04:53 local); v2 stops on a maintenance page without caching it and the
+  operator retries (exit 75), so the cost is night-time TempFail runs, never bad data. Watch for those.
+  8h × ~18 sites with a backlog exceeds 4 × 24h, so the pool runs OverCommitted (~12 sites a day, the rest
+  first the next day) until 12 or fewer sites have work.
 - Jobs (smoke-tested 2026-10-11: homepage through Cloudflare, a vehicle's categories, a category's parts):
 
 | Site config | Job params | Notes |
@@ -149,9 +155,15 @@ One run = one browser session working the queue until a time budget is spent:
    the vehicle list rarely changes): run the
    tree builder for `years_to_refresh` recent years and insert unknown vehicles as `pending`.
 3. **Claim targets** in order: `pending`, then `failed` with backoff, then `done` older than
-   `refresh_after` (✅ 180 days, user 2026-10-11), oldest first.
+   `refresh_after` (180 days) when refresh is on. ✅ Refresh is off for every site since 2026-12-10
+   (user: fill the dataset, don't re-scrape what's stored); Mopar was the last with it on.
 4. **Scrape one vehicle** with the existing per-car crawl (categories → diagrams → parts, through
-   webcache/imgcache), collecting everything in memory.
+   webcache/imgcache), collecting everything in memory. **A part's page is read at most once:** part
+   numbers this manufacturer already has with a title are linked without reading their page, matched on
+   (manufacturer, part number) — never on the URL, which changes when a site renames a part or moves
+   domain (2026-12-10, issue `docs/issues/2026_12_10_parts_direct_part_pages_reread_url_matching.md`).
+   webcache is read with no age limit, so a page read once is never fetched live again while webcache
+   holds it; discovery doesn't read through the cache.
 5. **Write it in one transaction** (§3.5), then mark the target. Wait `spacing + jitter` (⬜ 20–60 s)
    before the next vehicle.
 6. Stop when `SCRAPE_DEADLINE` is near, the queue is empty, or a stop condition fires (§3.4). Write a
@@ -393,6 +405,11 @@ stamp the current schema as the baseline, and write one revision for the §3.1 c
 roughly 50 minutes per vehicle including every part page. Later vehicles reuse part pages already
 fetched (parts are shared across a manufacturer), so the real figure for the backlog should be lower —
 unmeasured until the first runs.
+
+Measured 2026-11-10 → 2026-12-10 (prod run logs): 1,581 vehicles in ~1,057 run-hours (~1.5 vehicles/h,
+0.24/h for Audi to 3.4/h for Mopar); 260,725 part pages queued for 76,750 new parts. Most of the rest
+were parts already stored under another URL, re-read until known parts were matched on part number
+(2026-12-10).
 
 At 50 minutes per vehicle, 3,492 vehicles ≈ 2,900 hours of scraping. Against the current
 `junkyard-inventory`-style business hours (50 h/week) that is over a year. Options:

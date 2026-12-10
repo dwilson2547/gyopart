@@ -52,7 +52,7 @@ def updater(base_url, pages, categories=(), final_urls=None):
         return result
     u.get_page = get_page
     u._check_deadline = lambda: None
-    u._known_parts = lambda mfr, numbers: {}
+    u._known_parts = lambda mfr, numbers: set()
     return u
 
 

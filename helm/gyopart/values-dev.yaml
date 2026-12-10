@@ -49,12 +49,9 @@ scraping:
 
   pools:
     # Parts catalogue updater (parts-interchange/parts-direct/update-scraper/docs/design-v2.md): each
-    # manufacturer job runs once a day and works its queue until SCRAPE_DEADLINE (end of these hours).
+    # manufacturer job runs once a day and works its queue until SCRAPE_DEADLINE. Round the clock like prod.
     parts-direct:
       every: 1d
-      activeHours:
-        tz: America/New_York
-        hours: "06:00-23:00"
     junkyard-inventory:
       every: 1w
       activeHours:
@@ -217,7 +214,7 @@ scraping:
     # DB queue, so items per run vary with what is due — no zero/drop checks. Browser is its own browserless
     # sidecar (headed, scraping.browserSidecar); all site traffic goes through the VPN proxy.
     parts-direct:
-      image: dwilson2547/gyopart-scraper-parts-direct@sha256:6c9ae66fe0e62b5e63b619e1486a7d38e966e94fb3e72158971833f59e287d76
+      image: dwilson2547/gyopart-scraper-parts-direct@sha256:92614e66beb4df18b966b0f5da9e9a75e2b4a0a7431e87bd2a92376e6bac534e
       database: parts-interchange
       browserSidecar: true
       # Dev runs only prove a site works before it ships to prod (user, 2026-10-16); the scraper stops gracefully
@@ -236,7 +233,7 @@ scraping:
         limits: {memory: 1Gi}
       jobs:
         # Suspended: prod runs the updater now (dev was the pilot), and one site shouldn't be scraped twice.
-        parts-direct-mopar: {pool: parts-direct, params: {config: fiat}, suspend: true}
+        parts-direct-mopar: {pool: parts-direct, params: {config: fiat, refresh: false}, suspend: true}
         # New site (2026-10-13): Alfa Romeo, OEM catalogues from 2017 only, so discovery reaches back 10 years.
         parts-direct-alfa: {pool: parts-direct, params: {config: alfa, refresh: false, discovery_years: 10, discovery_interval_days: 30}}
         # New domains (2026-10-16, design-v2 §0): one manual run each to see whether Cloudflare clears through the VPN.

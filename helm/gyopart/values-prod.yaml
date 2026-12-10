@@ -34,12 +34,10 @@ scraping:
   pools:
     # Parts catalogue updater (parts-interchange/parts-direct/update-scraper/docs/design-v2.md). Daily,
     # but a run with nothing to do exits before touching the site: in practice each site is visited for
-    # monthly discovery (new vehicles) and while it has a backlog.
+    # monthly discovery (new vehicles) and while it has a backlog. Round the clock since 2026-12-10 (user:
+    # the traffic is proxied, so no office hours unless blocks show up; the 2024 scrape ran 24/7).
     parts-direct:
       every: 1d
-      activeHours:
-        tz: America/New_York
-        hours: "06:00-23:00"
     # Yards whose whole inventory is one cheap request: daily, so a car shows up the day after it
     # lands (US Auto Supply's feed refreshes around 01:30).
     junkyard-daily:
@@ -66,14 +64,16 @@ scraping:
       suspendAfter: 3
 
   scrapers:
-    # One image for every manufacturer site, one job per site. Runs are capped at 3h (SCRAPE_DEADLINE
-    # lands ~10 min before) so 4 at a time rotate through every site with work in the 17h window.
+    # One image for every manufacturer site, one job per site. Runs are capped at 8h (user, 2026-12-10;
+    # SCRAPE_DEADLINE lands ~10 min before). 4 at a time × 24h = 96 run-hours a day, fewer than 8h × the
+    # ~18 sites with a backlog, so the pool is OverCommitted: ~12 sites run a day and the rest go first the
+    # next day (operator catch-up). It fits again once 12 or fewer sites have work. Was 3h in a 17h window.
     # Browser: its own browserless sidecar (headed, scraping.browserSidecar); site traffic goes through the VPN proxy.
     parts-direct:
       image: dwilson2547/gyopart-scraper-parts-direct@sha256:6c9ae66fe0e62b5e63b619e1486a7d38e966e94fb3e72158971833f59e287d76
       database: parts-interchange
       browserSidecar: true
-      timeout: 3h
+      timeout: 8h
       health: {minItems: 0, maxDropPct: 100}
       policy:
         concurrency: 4
@@ -87,8 +87,9 @@ scraping:
         requests: {cpu: 250m, memory: 512Mi}
         limits: {memory: 1Gi}
       jobs:
-        # Mopar (the full catalogue lives on the 'fiat' site): backlog of never-filled vehicles, refresh on.
-        parts-direct-mopar: {pool: parts-direct, params: {config: fiat, discovery_interval_days: 30}}
+        # Mopar (the full catalogue lives on the 'fiat' site): backlog of never-filled vehicles. Refresh off
+        # like every other site since 2026-12-10 (user: fill the dataset, don't re-scrape what we have).
+        parts-direct-mopar: {pool: parts-direct, params: {config: fiat, refresh: false, discovery_interval_days: 30}}
         # Every other site changes rarely (user, 2026-10-11): new vehicles only, looked for monthly.
         # New domains 2026-10-16, each proven by a dev run (design-v2 §0): vw, mazda, and audi/acura/porsche
         # on <make>.oempartsonline.com. No suzuki job: its catalogue is complete (Suzuki left the US in 2013).

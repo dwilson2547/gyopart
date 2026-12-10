@@ -44,7 +44,7 @@ def main():
     from scraper_v2 import ImageQueue
     up.images = ImageQueue(up.save_image, 2)
     if a.refetch_parts:
-        up._known_parts = lambda mfr, nums: {}
+        up._known_parts = lambda mfr, nums: set()
 
     conn = psycopg2.connect(os.environ["PARTS_INTERCHANGE_DATABASE_URL"])
     cur = conn.cursor()
