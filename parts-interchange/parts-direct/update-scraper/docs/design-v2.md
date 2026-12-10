@@ -194,26 +194,32 @@ written to webcache, and a webcache hit that fails validation is deleted (alread
 
 | Condition | Action | Exit |
 |---|---|---|
-| maintenance page or a Cloudflare challenge that doesn't clear, a 403 / 429, or a redirect to another domain, on one vehicle's pages | **site check** (below): the site reads normally → that vehicle `failed`, continue; it doesn't → stop, the vehicle stays `pending` | 75 unavailable, 65 blocked / moved / changed |
+| maintenance page or a Cloudflare challenge that doesn't clear, a 403, or a redirect to another domain, on one vehicle's pages | **site check** (below): the site reads normally → that vehicle `failed`, continue; it doesn't → stop, the vehicle stays `pending` | 75 unavailable, 65 blocked / moved / changed |
+| 429 | stop the run at once (it is about the run's request rate, never one vehicle) | 65 |
 | the same at session start, or the VPN down | stop the run | 75 (65 blocked / moved) |
 | one page times out, answers 5xx or a `net::ERR_*` (since 2026-12-10) | retry after 30 s and 2 min, then skip it: a part is recorded `skipped`, a category/vehicle page fails that vehicle; continue | — |
 | 5 pages in a row still failing that way | as a challenge on one vehicle: site check | 75 |
 | a category page answers 404 / "Page Not Found" (a dead link the site lists) | skip that category; more than 10% of a vehicle's categories dead fails the vehicle (2026-12-10) | — |
 | one vehicle's page fails to parse; a vehicle page without a category list; every category page of a vehicle unreadable (no category name) | target `failed` + `last_error`; continue | — |
-| a vehicle's page is gone or leads elsewhere on the site (§3.6) | target `gone`; continue | — |
+| a vehicle's page is gone or leads to another vehicle page (§3.6) | target `gone`; continue | — |
+| a vehicle's URL leads off the vehicle pages (homepage, login, region page) | target `failed` (retried with backoff: a hiccup, not a dropped vehicle) | — |
 | a real page with no categories, the sidebar still there (accessories only) | target `no_catalog`; continue | — |
-| streaks since the last vehicle written with parts: 5 failed, 25 gone, 10 empty (`no_catalog` or written without parts) | site check: reads normally → continue, that streak's limit doubles; it doesn't → stop, and the streak's `gone` / empty rows go back to `pending` | 65 (75 if the site is unavailable) |
+| streaks since the last vehicle written with parts: 5 failed, 25 gone, 10 empty (`no_catalog` or written without parts) | site check: reads normally → continue, that streak's limit doubles; it doesn't → stop | 65 (75 if the site is unavailable) |
 | `SCRAPE_DEADLINE` reached / queue empty | normal stop | 0 |
 
 This is the rule the 2024 scrape lacked: an outage page cost seconds and a real vehicle hours, so the
 scraper "finished" 3,277 vehicles in under five hours during one maintenance window.
 
 **Site check (2026-12-10).** Is it the site, or the rows? Before a stop caused by one vehicle or a streak,
-the run reads the homepage and the most recently scraped vehicle that has parts, live (never from
-webcache): the vehicle page must stay put and list categories, and one of its first three category pages
-must list parts. Both fine: the trouble is in the rows. Otherwise the run stops, as it always did. At most
-10 checks a run (then it stops as 75). With no vehicle that has parts yet (a new site), it stops as
-before. Until then a vehicle handed back by a stop was claimed first by the next run and stopped it again
+the run reads the homepage and up to three recently scraped vehicles with parts (latest per model), live
+(never from webcache): a vehicle page must stay put and list categories, and one of its first three
+category pages must list parts. The homepage and any one of those vehicles fine: the trouble is in the
+rows (one renamed reference vehicle must not read as a changed site). Otherwise the run stops, as it always
+did, and every row recorded `gone` or empty since the last vehicle with parts goes back to `pending` (a
+changed site can read as a mix of empty, gone and failed vehicles). At most 10 checks a run (then it stops
+as 75). With no vehicle that has parts yet (a new site), a challenge or block stops as it used to (75 / 65),
+and so do failed and gone streaks (65); an empty streak carries on, since a new site's newest years,
+scraped first, can all be empty. Until then a vehicle handed back by a stop was claimed first by the next run and stopped it again
 (Mazda's old-domain row: 9 runs in the 30 days to 2026-12-10), and five stale rows in a row ended 12 runs in 30 days.
 The empty streak is the guard for a markup change, which would otherwise read every vehicle as having
 nothing to sell, and with refresh off no `no_catalog` or `done` row is looked at again.

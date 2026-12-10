@@ -147,21 +147,25 @@ def reopen(cur, target_ids: list[int]) -> None:
                     (list(target_ids),))
 
 
-def reference_vehicle(cur, mfr_id: int, exclude_id: int) -> Optional[str]:
-    """The page of the most recently scraped vehicle that has parts (not exclude_id): what a site check
-    reads to tell a changed site from bad rows."""
+def reference_vehicles(cur, mfr_id: int, exclude_id: int, limit: int = 3) -> list[str]:
+    """Pages of the most recently scraped vehicles that have parts (not exclude_id), one per model: what a
+    site check reads to tell a changed site from bad rows. More than one, so that a single renamed
+    reference doesn't read as a changed site."""
     cur.execute(
         """
-        SELECT st.page_url FROM scrape_target st
-        WHERE st.manufacturer_id = %s AND st.status = 'done' AND st.id <> %s AND st.page_url IS NOT NULL
-          AND st.car_id IS NOT NULL AND EXISTS (SELECT 1 FROM car_parts cp WHERE cp.car_id = st.car_id)
-        ORDER BY st.last_scraped_at DESC NULLS LAST, st.id DESC
-        LIMIT 1
+        SELECT page_url FROM (
+            SELECT DISTINCT ON (st.model) st.page_url, st.last_scraped_at, st.id
+            FROM scrape_target st
+            WHERE st.manufacturer_id = %s AND st.status = 'done' AND st.id <> %s AND st.page_url IS NOT NULL
+              AND st.car_id IS NOT NULL AND EXISTS (SELECT 1 FROM car_parts cp WHERE cp.car_id = st.car_id)
+            ORDER BY st.model, st.last_scraped_at DESC NULLS LAST, st.id DESC
+        ) latest_per_model
+        ORDER BY last_scraped_at DESC NULLS LAST, id DESC
+        LIMIT %s
         """,
-        (mfr_id, exclude_id),
+        (mfr_id, exclude_id, limit),
     )
-    row = cur.fetchone()
-    return row[0] if row else None
+    return [row[0] for row in cur.fetchall()]
 
 
 def mark_failed(cur, target_id: int, error: str) -> None:

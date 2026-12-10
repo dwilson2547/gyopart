@@ -187,12 +187,15 @@ def test_reopen_puts_rows_back_to_pending(cur):
     q.reopen(cur, [])  # nothing to do
 
 
-def test_reference_vehicle_is_the_latest_one_with_parts(cur):
+def test_reference_vehicles_are_the_latest_with_parts_one_per_model(cur):
     now = datetime.utcnow()
     add(cur, "old", "done", last=now - timedelta(days=9), car_id=car(cur, parts=2), url="https://x/old")
     add(cur, "empty", "done", last=now, car_id=car(cur, parts=0), url="https://x/empty")
     latest = add(cur, "new", "done", last=now - timedelta(days=1), car_id=car(cur, parts=2), url="https://x/new")
+    add(cur, "new", "done", last=now - timedelta(days=2), car_id=car(cur, parts=2), url="https://x/new-2016",
+        year="2016")  # same model: only its latest counts
     add(cur, "other", "done", mfr=2, last=now, car_id=car(cur, parts=2), url="https://x/other-mfr")
-    assert q.reference_vehicle(cur, 1, exclude_id=0) == "https://x/new"
-    assert q.reference_vehicle(cur, 1, exclude_id=latest) == "https://x/old"
-    assert q.reference_vehicle(cur, 3, exclude_id=0) is None
+    assert q.reference_vehicles(cur, 1, exclude_id=0) == ["https://x/new", "https://x/old"]
+    assert q.reference_vehicles(cur, 1, exclude_id=latest) == ["https://x/new-2016", "https://x/old"]
+    assert q.reference_vehicles(cur, 1, exclude_id=0, limit=1) == ["https://x/new"]
+    assert q.reference_vehicles(cur, 3, exclude_id=0) == []

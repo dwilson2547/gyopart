@@ -61,6 +61,7 @@ MAX_CONSECUTIVE_GONE = 25
 # silently now that nothing is refreshed.
 MAX_CONSECUTIVE_EMPTY = 10
 MAX_SITE_CHECKS = 10  # per run; past that the run stops as transient (75) instead of checking again
+REFERENCE_VEHICLES = 3  # a site check passes if any of these (different models) still reads normally
 # On every vehicle page, also one with nothing to sell (it lists accessories only; GM 2027 Enclave, Audi
 # 2026 Q5, checked 2026-12-10). A page without it isn't an empty vehicle; it's a page we can't read.
 CATEGORY_SIDEBAR = "div.oem-sidebar-categories"
@@ -267,8 +268,15 @@ class SiteMoved(Exception):
 
 
 class VehicleMoved(Exception):
-    """The vehicle's URL leads elsewhere on the site (slugs changed: Mercedes' renamed trims redirect to
-    the new trim's page): recorded as gone (q.mark_gone) like VehicleGone, never 'no catalogue'."""
+    """The vehicle's URL leads to another vehicle page on the site (slugs changed: Mercedes' renamed trims
+    redirect to the new trim's page): recorded as gone (q.mark_gone) like VehicleGone, never 'no
+    catalogue'. A redirect off the vehicle pages altogether is RedirectedAway."""
+
+
+class RedirectedAway(Exception):
+    """The vehicle's URL led off the vehicle pages (homepage, a login or region page): more likely a site
+    hiccup than a vehicle the site dropped, so the vehicle fails and is retried with backoff instead of
+    being recorded as gone, which is final."""
 
 
 class VehicleGone(VehicleMoved):
@@ -321,6 +329,11 @@ class FailureStreaks:
 
     def describe(self, kind: str) -> str:
         return f"{len(self.ids[kind])} {self.WHAT[kind]} in a row; last: {self.last.get(kind)}"
+
+    def final_rows(self) -> list[int]:
+        """Rows recorded gone or empty since the last vehicle with parts (those are never claimed again):
+        what a changed site may have misread, put back when the run stops on a failed site check."""
+        return self.ids["gone"] + self.ids["empty"]
 
 
 class NoCatalog(Exception):
@@ -782,6 +795,8 @@ class UpdaterV2:
         if final != wanted:
             if _is_model_page(final, wanted):
                 raise VehicleGone(f"redirected to its model page {self.last_final_url}")
+            if not final.startswith("/v-"):
+                raise RedirectedAway(f"redirected off the vehicle pages to {self.last_final_url}")
             raise VehicleMoved(f"redirected to {self.last_final_url}")
         categories = self.parser.parse_cached_page(page, PageType.CATEGORIES)
         if not categories:
@@ -859,26 +874,37 @@ class UpdaterV2:
 
     # ── is it the site, or the rows? ───────────────────────────────────────────────────────────
 
-    def _site_check(self, conn, mfr_id: int, exclude_id: int) -> Optional[RunStopped]:
-        """Read the homepage and a vehicle known to have parts, live. None when both read normally: the
+    def _site_check(self, conn, mfr_id: int, exclude_id: int, unchecked: Optional[int]) -> Optional[RunStopped]:
+        """Read the homepage and vehicles known to have parts, live. None when the site reads normally: the
         trouble is in the rows the run met, which are recorded and the run goes on. Otherwise the stop to
         make, with what failed. Until 2026-12-10 one vehicle's challenge page (Mazda's old domain) or five
         stale rows in a row stopped the run outright, and a vehicle handed back by a stop was claimed first
-        by the next run, which stopped on it again."""
+        by the next run, which stopped on it again.
+
+        unchecked: the exit code to stop with when there is no vehicle with parts to compare with yet (a
+        new site), as before the check existed; None to carry on once the homepage reads."""
         self._site_checks += 1
         if self._site_checks > MAX_SITE_CHECKS:
             return RunStopped(75, f"site already checked {MAX_SITE_CHECKS} times this run")
-        print(f"  site check {self._site_checks}/{MAX_SITE_CHECKS}: homepage and a vehicle known to have parts",
+        print(f"  site check {self._site_checks}/{MAX_SITE_CHECKS}: homepage and vehicles known to have parts",
               flush=True)
+        problems = []
         try:
             self._navigate_retrying(self.base_url)
             self.parser.check_page(self._content())
             with conn.cursor() as cur:
-                ref = q.reference_vehicle(cur, mfr_id, exclude_id)
+                refs = q.reference_vehicles(cur, mfr_id, exclude_id, REFERENCE_VEHICLES)
             conn.commit()
-            if ref is None:
-                return RunStopped(65, "site check: no vehicle known to have parts to check against")
-            why = self._reference_problem(_on_site(ref, self.base_url))
+            if not refs:
+                if unchecked is None:
+                    print("  homepage reads normally; no vehicle with parts to compare with yet: carrying on",
+                          flush=True)
+                    return None
+                return RunStopped(unchecked, "site check: no vehicle known to have parts to check against")
+            for ref in refs:  # one renamed reference must not read as a changed site
+                problems.append(self._reference_problem(_on_site(ref, self.base_url)))
+                if problems[-1] is None:
+                    break
         except (SiteUnavailableError, InternetDownError, vpn.VpnUnavailable) as ex:
             return RunStopped(75, f"site check: site unavailable: {ex}")
         except (Browser403Error, Browser429Error) as ex:
@@ -889,8 +915,9 @@ class UpdaterV2:
             return ex
         except Exception as ex:  # noqa: BLE001 — can't tell: stop as transient, as before the check existed
             return RunStopped(75, f"site check failed: {type(ex).__name__}: {str(ex)[:200]}")
-        if why:
-            return RunStopped(65, f"site check: {why}")
+        if problems[-1] is not None:
+            more = f" (and {len(problems) - 1} more vehicle(s) known to have parts)" if len(problems) > 1 else ""
+            return RunStopped(65, f"site check: {problems[0]}{more}")
         print("  site reads normally: the trouble is in these rows; carrying on", flush=True)
         return None
 
@@ -1084,7 +1111,9 @@ class UpdaterV2:
                 self.request_auth.close()
         return self.stats
 
-    SITE_ERRORS = (SiteUnavailableError, Browser403Error, Browser429Error, SiteMoved)
+    # Met on one vehicle's pages: the site, or just this vehicle? A 429 is about the run's request rate,
+    # never one vehicle: it stops at once, without sending a site check more requests.
+    SITE_ERRORS = (SiteUnavailableError, Browser403Error, SiteMoved)
 
     def _work_one(self, conn, mfr_id: int, t: Target, streaks: FailureStreaks) -> str:
         """Crawl and record one claimed vehicle: "next", "again" (browser replaced; no pause owed) or
@@ -1137,12 +1166,16 @@ class UpdaterV2:
         except (InternetDownError, vpn.VpnUnavailable) as ex:
             self._hand_back(conn, t)
             raise RunStopped(75, f"site unavailable: {ex}") from ex
+        except Browser429Error as ex:
+            self._hand_back(conn, t)
+            raise RunStopped(65, _site_error(ex)) from ex
         except self.SITE_ERRORS as ex:
-            # Challenge, block or off-site redirect on this vehicle's pages: the site, or just this vehicle?
             conn.rollback()
-            stop = self._site_check(conn, mfr_id, t.id)
+            # Without a vehicle to compare with, the stop it always was: unavailable 75, blocked / moved 65.
+            stop = self._site_check(conn, mfr_id, t.id, 75 if isinstance(ex, SiteUnavailableError) else 65)
             if stop is not None:
                 self._hand_back(conn, t)
+                self._reopen(conn, streaks.final_rows())
                 raise RunStopped(stop.exit_code, f"{_site_error(ex)}; {stop.reason}") from ex
             kind, what = "failed", self._fail(conn, t, ex)
         except Exception as ex:  # noqa: BLE001 — one vehicle's failure is recorded, run goes on
@@ -1153,16 +1186,23 @@ class UpdaterV2:
                 return "again"
             kind, what = "failed", self._fail(conn, t, ex)
         if kind and streaks.record(kind, t.id, what):
-            stop = self._site_check(conn, mfr_id, t.id)
+            # Without a vehicle to compare with: failed and gone streaks stop as they always did; a new
+            # site's newest years can all be empty, so that streak carries on once the homepage reads.
+            stop = self._site_check(conn, mfr_id, t.id, None if kind == "empty" else 65)
             if stop is not None:
-                if kind != "failed":  # gone / empty rows are final: undo what the changed site made of them
-                    with conn.cursor() as cur:
-                        q.reopen(cur, streaks.ids[kind])
-                    conn.commit()
-                    print(f"  put {len(streaks.ids[kind])} vehicle(s) back in the queue", flush=True)
+                self._reopen(conn, streaks.final_rows())
                 raise RunStopped(stop.exit_code, f"{streaks.describe(kind)}; {stop.reason}")
             streaks.passed(kind)
         return "next"
+
+    def _reopen(self, conn, target_ids: list[int]) -> None:
+        """Gone and empty rows are final: undo what a changed site may have made of them."""
+        if not target_ids:
+            return
+        with conn.cursor() as cur:
+            q.reopen(cur, target_ids)
+        conn.commit()
+        print(f"  put {len(target_ids)} vehicle(s) recorded gone or empty back in the queue", flush=True)
 
     def _hand_back(self, conn, t: Target) -> None:
         conn.rollback()

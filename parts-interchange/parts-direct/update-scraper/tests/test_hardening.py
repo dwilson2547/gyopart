@@ -15,12 +15,12 @@ import vpn  # noqa: E402
 import work_queue  # noqa: E402
 from scraper_v2 import (  # noqa: E402
     MAX_CONSECUTIVE_EMPTY, MAX_CONSECUTIVE_FAILURES, MAX_CONSECUTIVE_GONE, MAX_SITE_CHECKS, DeadlineReached,
-    FailureStreaks, NoCatalog, PageFetchError, RunStats, RunStopped, SiteMoved, UnrecognisedPage, UpdaterV2,
-    VehicleGone, VehicleMoved, _no_categories,
+    REFERENCE_VEHICLES, FailureStreaks, NoCatalog, PageFetchError, RedirectedAway, RunStats, RunStopped, SiteMoved,
+    UnrecognisedPage, UpdaterV2, VehicleGone, VehicleMoved, _no_categories,
 )
 from utils.CachedParser import CachedParser  # noqa: E402
 from utils.Constants import PageType  # noqa: E402
-from utils.Exceptions import Browser403Error, PageRetrievalError, SiteUnavailableError  # noqa: E402
+from utils.Exceptions import Browser403Error, Browser429Error, PageRetrievalError, SiteUnavailableError  # noqa: E402
 from writer import ScrapedVehicle, Target, WriteStats, as_number, cut  # noqa: E402
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
@@ -89,6 +89,20 @@ def test_crawl_of_a_stale_slug_is_gone():
     u = crawler(SUBARU, {SOLTERRA: fixture("trims_page.html")})
     with pytest.raises(VehicleGone):
         u.crawl(target(SOLTERRA, "2023"))
+
+
+@pytest.mark.parametrize("final", ["/", "/login", "/region-select?next=/v-2027-buick"])
+def test_a_redirect_off_the_vehicle_pages_is_a_retried_failure_not_gone(final):
+    # A hiccup that sends a vehicle to the homepage must not drop it from the queue for good.
+    u = crawler(GM, {ENCLAVE: "x"}, final_urls={ENCLAVE: GM + final})
+    with pytest.raises(RedirectedAway):
+        u.crawl(target())
+
+
+def test_a_redirect_to_another_vehicle_page_is_still_a_move():
+    u = crawler(GM, {ENCLAVE: "x"}, final_urls={ENCLAVE: GM + "/v-2027-buick-enclave--avenir--2-5l-l4-turbo"})
+    with pytest.raises(VehicleMoved):
+        u.crawl(target())
 
 
 class Parser:
@@ -249,8 +263,8 @@ def worker(monkeypatch, crawl, site_check=None, car_parts=10):
     u.stats = RunStats()
     u.images = Images()
     u.crawl = crawl
-    u.checks = []
-    u._site_check = lambda conn, mfr, tid: u.checks.append(tid) or site_check
+    u.checks, u.unchecked = [], []
+    u._site_check = lambda conn, mfr, tid, unchecked: u.checks.append(tid) or u.unchecked.append(unchecked) or site_check
     u._browser = type("B", (), {"is_connected": lambda self: True})()
     monkeypatch.setattr(scraper_v2, "write_vehicle", lambda *a: WriteStats(car_id=7, car_parts=car_parts))
     return u
@@ -371,6 +385,59 @@ def test_a_failed_streak_on_a_broken_site_stops_without_reopening(monkeypatch, q
     assert not any(c[0] == "reopen" for c in queue)  # failed rows retry on their own backoff
 
 
+def test_a_429_stops_at_once_without_probing_the_site(monkeypatch, queue):
+    u = worker(monkeypatch, raising(Browser429Error("Too Many Requests")))
+    with pytest.raises(RunStopped) as stop:
+        u._work_one(Conn(), 1, target(tid=4), FailureStreaks())
+    assert stop.value.exit_code == 65 and u.checks == [] and queue == [("release", 4)]
+
+
+def test_without_a_vehicle_to_compare_with_each_trigger_stops_as_it_used_to(monkeypatch, queue):
+    for ex, code in [(SiteUnavailableError("Just a moment..."), 75), (Browser403Error("x"), 65),
+                     (SiteMoved("www.a.com redirects to www.b.com"), 65)]:
+        u = worker(monkeypatch, raising(ex))
+        u._work_one(Conn(), 1, target(tid=1), FailureStreaks())
+        assert u.unchecked == [code]
+    for ex, kind, n in [(PageRetrievalError("x"), "failed", MAX_CONSECUTIVE_FAILURES),
+                        (VehicleGone("x"), "gone", MAX_CONSECUTIVE_GONE),
+                        (NoCatalog(), "empty", MAX_CONSECUTIVE_EMPTY)]:
+        u = worker(monkeypatch, raising(ex))
+        s = FailureStreaks()
+        for tid in range(n):
+            u._work_one(Conn(), 1, target(tid=tid), s)
+        # a new site's newest years can all be empty: that streak carries on once the homepage reads
+        assert u.unchecked == [None if kind == "empty" else 65], kind
+
+
+def test_a_failed_check_puts_back_every_row_recorded_gone_or_empty_since_the_last_good_vehicle(monkeypatch, queue):
+    # A markup change can read as a mix: some vehicles empty, some gone, some failed.
+    s = FailureStreaks()
+    worker(monkeypatch, raising(VehicleGone("x")))._work_one(Conn(), 1, target(tid=1), s)
+    worker(monkeypatch, raising(NoCatalog()))._work_one(Conn(), 1, target(tid=2), s)
+    worker(monkeypatch, raising(NoCatalog()))._work_one(Conn(), 1, target(tid=3), s)
+    broken = worker(monkeypatch, raising(PageRetrievalError("x")), site_check=RunStopped(65, "site check: x"))
+    for tid in range(10, 10 + MAX_CONSECUTIVE_FAILURES - 1):
+        broken._work_one(Conn(), 1, target(tid=tid), s)
+    with pytest.raises(RunStopped, match="vehicles failed in a row"):
+        broken._work_one(Conn(), 1, target(tid=99), s)
+    assert queue[-1] == ("reopen", [1, 2, 3])
+
+
+def test_a_challenge_on_a_changed_site_puts_back_rows_recorded_gone_or_empty(monkeypatch, queue):
+    s = FailureStreaks()
+    worker(monkeypatch, raising(NoCatalog()))._work_one(Conn(), 1, target(tid=2), s)
+    down = worker(monkeypatch, raising(Browser403Error("x")), site_check=RunStopped(65, "site check: x"))
+    with pytest.raises(RunStopped):
+        down._work_one(Conn(), 1, target(tid=5), s)
+    assert queue[-2:] == [("release", 5), ("reopen", [2])]
+
+
+def test_a_redirect_off_the_vehicle_pages_fails_the_vehicle(monkeypatch, queue):
+    u = worker(monkeypatch, raising(RedirectedAway("redirected off the vehicle pages to https://x/")))
+    assert u._work_one(Conn(), 1, target(tid=6), FailureStreaks()) == "next"
+    assert queue == [("mark_failed", 6)]
+
+
 def test_vpn_down_stops_without_a_site_check(monkeypatch, queue):
     u = worker(monkeypatch, raising(vpn.VpnUnavailable("no exit IP")))
     with pytest.raises(RunStopped) as stop:
@@ -406,7 +473,8 @@ def checker(monkeypatch, ref, pages, homepage="<html>home</html>", final_urls=No
             raise result
         return result
     u.get_page = get_page
-    monkeypatch.setattr(work_queue, "reference_vehicle", lambda cur, mfr, exclude: ref)
+    refs = [ref] if isinstance(ref, str) else list(ref or [])
+    monkeypatch.setattr(work_queue, "reference_vehicles", lambda cur, mfr, exclude, limit: refs[:limit])
     return u
 
 
@@ -427,7 +495,7 @@ REF = GM + "/v-2025-chevrolet-tahoe--lt--5-3l-v8-gas"
 def test_site_check_passes_when_a_vehicle_known_to_have_parts_still_reads(monkeypatch):
     u = checker(monkeypatch, REF, {REF: "vehicle"})
     u.parser = HomeParser([f"{REF}/c0"])
-    assert u._site_check(Conn(), 1, 99) is None
+    assert u._site_check(Conn(), 1, 99, 65) is None
     assert u.navigated == [GM]
     assert all(kw == {"live": True} for _url, kw in u.calls)  # never trust the cache for this
 
@@ -435,33 +503,55 @@ def test_site_check_passes_when_a_vehicle_known_to_have_parts_still_reads(monkey
 def test_site_check_fails_when_the_reference_vehicle_shows_no_categories(monkeypatch):
     u = checker(monkeypatch, REF, {REF: "vehicle"})
     u.parser = HomeParser([])
-    stop = u._site_check(Conn(), 1, 99)
+    stop = u._site_check(Conn(), 1, 99, 65)
     assert stop.exit_code == 65 and "markup changed" in stop.reason
 
 
 def test_site_check_fails_when_the_reference_vehicle_shows_no_parts(monkeypatch):
     u = checker(monkeypatch, REF, {REF: "vehicle", f"{REF}/c0": "unreadable", f"{REF}/c1": "unreadable"})
     u.parser = HomeParser([f"{REF}/c0", f"{REF}/c1"])
-    assert "no parts on the first category pages" in u._site_check(Conn(), 1, 99).reason
+    assert "no parts on the first category pages" in u._site_check(Conn(), 1, 99, 65).reason
 
 
 def test_site_check_fails_when_the_reference_vehicle_leads_elsewhere(monkeypatch):
     u = checker(monkeypatch, REF, {REF: "vehicle"}, final_urls={REF: GM + "/v-2025-chevrolet-tahoe"})
     u.parser = HomeParser([f"{REF}/c0"])
-    stop = u._site_check(Conn(), 1, 99)
+    stop = u._site_check(Conn(), 1, 99, 65)
     assert stop.exit_code == 65 and "leads to" in stop.reason
 
 
-def test_site_check_without_a_reference_vehicle_stops_as_before(monkeypatch):
+def test_site_check_without_a_reference_vehicle_stops_as_the_caller_says(monkeypatch):
+    for unchecked in (65, 75):
+        u = checker(monkeypatch, None, {})
+        u.parser = HomeParser([])
+        assert u._site_check(Conn(), 1, 99, unchecked).exit_code == unchecked
     u = checker(monkeypatch, None, {})
     u.parser = HomeParser([])
-    assert u._site_check(Conn(), 1, 99).exit_code == 65
+    assert u._site_check(Conn(), 1, 99, None) is None and u.navigated == [GM]
+
+
+REF2, REF3 = GM + "/v-2025-gmc-sierra-1500--slt--5-3l-v8-gas", GM + "/v-2024-cadillac-xt5--luxury--3-6l-v6-gas"
+
+
+def test_one_renamed_reference_vehicle_does_not_read_as_a_changed_site(monkeypatch):
+    u = checker(monkeypatch, [REF, REF2, REF3], {}, final_urls={REF: GM + "/v-2025-chevrolet-tahoe"})
+    u.parser = HomeParser([f"{REF}/c0"])
+    assert u._site_check(Conn(), 1, 99, 65) is None
+    assert [url for url, _kw in u.calls if url in (REF, REF2, REF3)] == [REF, REF2]  # stops at the first good one
+
+
+def test_every_reference_vehicle_failing_is_a_changed_site(monkeypatch):
+    u = checker(monkeypatch, [REF, REF2, REF3], {})
+    u.parser = HomeParser([])
+    stop = u._site_check(Conn(), 1, 99, 65)
+    assert stop.exit_code == 65 and REF in stop.reason and "and 2 more" in stop.reason
+    assert REFERENCE_VEHICLES == 3
 
 
 def test_site_check_on_a_challenged_homepage_stops_as_transient(monkeypatch):
     u = checker(monkeypatch, REF, {REF: "vehicle"})
     u.parser = HomeParser([f"{REF}/c0"], challenge=True)
-    stop = u._site_check(Conn(), 1, 99)
+    stop = u._site_check(Conn(), 1, 99, 65)
     assert stop.exit_code == 75 and "site unavailable" in stop.reason
 
 
@@ -469,8 +559,8 @@ def test_site_checks_are_capped_per_run(monkeypatch):
     u = checker(monkeypatch, REF, {REF: "vehicle"})
     u.parser = HomeParser([f"{REF}/c0"])
     for _ in range(MAX_SITE_CHECKS):
-        assert u._site_check(Conn(), 1, 99) is None
-    stop = u._site_check(Conn(), 1, 99)
+        assert u._site_check(Conn(), 1, 99, 65) is None
+    stop = u._site_check(Conn(), 1, 99, 65)
     assert stop.exit_code == 75 and u.navigated == [GM] * MAX_SITE_CHECKS
 
 
