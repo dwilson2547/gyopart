@@ -73,6 +73,11 @@ spec:
   health:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- with $scraper.proxy }}
+  # Each run gets one proxy from this ProxyPool (scrape-job-manager design §4.7), set into proxy.env.
+  proxy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- range $jobName, $job := $scraper.jobs }}
 ---
 apiVersion: scrape.danwils.com/v1alpha1
