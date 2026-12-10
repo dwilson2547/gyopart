@@ -55,11 +55,15 @@ robots.txt disallows `/yard/` for every user agent.
 
 - Offline: the new latest-arrivals logic against the cached 2026-12-08 speedway page (known top card
   plus known older cards: 39 new, incremental; only the top card known: full crawl).
-- Dev, 2026-12-10: arizona read 5 pages and stored 103 vehicles. speedway and las-parts fell back to
+- Dev, 2026-12-10: arizona read 5 pages and stored 103 vehicles. las-parts finished a full crawl (373
+  pages, 15 min: 3,514 vehicles, 359 new, 471 deactivated). speedway also fell back to
   full crawls (the dev DB was 57 days stale) and parsed vehicles.
 - Dev request-auth defaults to 1 s per request, not prod's 5 s. stricker got a 429 after 8 requests at
-  1 s, so its dev domain was set to `base_delay_ms=5000` before re-running. At 5 s it fetched pages
-  without a 429 and parsed vehicles (00:33–00:35 UTC).
+  1 s, so its dev domain was set to `base_delay_ms=5000` before re-running. At 5 s it ran three
+  minutes (00:33–00:36 UTC) and parsed vehicles. Then the operator's image retest started the prod job
+  at 00:35, not in the next pool window, and both runs got 429 at 00:36: two crawlers on one IP. The
+  prod run's first request still waited the stale 60 s; the following ones were 5 s apart. stricker is
+  suspended again, and still unproven in prod.
 
 ## Lessons
 

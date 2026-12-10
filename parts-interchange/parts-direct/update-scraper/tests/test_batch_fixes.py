@@ -33,9 +33,10 @@ class NavigatingPage:
         self.waits += 1
 
 
-def bare_updater(page=None):
+def bare_updater(page=None, base_url="https://example.test"):
     u = object.__new__(UpdaterV2)  # skip __init__: it needs real service URLs
     u._page = page
+    u.base_url = base_url  # crawl() moves queue URLs onto this host
     return u
 
 
@@ -76,7 +77,7 @@ def test_content_does_not_retry_other_errors():
 
 
 def test_aftermarket_redirect_is_not_oem_not_a_failure():
-    u = bare_updater()
+    u = bare_updater(base_url="https://www.moparpartsproonline.com")
     url = "https://www.moparpartsproonline.com/v-2027-buick-envision--avenir--2-0l-l4-gas"
 
     def get_page(_url):

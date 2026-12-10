@@ -181,8 +181,11 @@ written to webcache, and a webcache hit that fails validation is deleted (alread
 | one page times out or answers 5xx | retry after 30 s and 2 min, then skip it: a part is recorded `skipped`, a category/vehicle page fails that vehicle; continue | — |
 | 5 pages in a row still failing that way | stop the run; the in-flight vehicle stays `pending` | 75 |
 | 403 / 429 | stop the run | 65 (blocked: no quick retry; counts toward suspension) |
+| a category page answers 404 / "Page Not Found" (a dead link the site lists) | skip that category; more than 10% of a vehicle's categories dead fails the vehicle (2026-12-10) | — |
 | one vehicle's page fails to parse | target `failed` + `last_error`; continue | — |
-| 5 consecutive vehicle failures | stop the run | 65 |
+| a vehicle's page is gone: 404 / "Page Not Found", or a redirect to its own model page | target `failed` (`VehicleGone`); counted on its own streak | — |
+| 5 consecutive vehicle failures (gone vehicles not counted) | stop the run | 65 |
+| 25 consecutive gone vehicles: the site itself changed | stop the run | 65 |
 | `SCRAPE_DEADLINE` reached / queue empty | normal stop | 0 |
 
 This is the rule the 2024 scrape lacked: an outage page cost seconds and a real vehicle hours, so the
@@ -221,6 +224,15 @@ vehicle URL that redirects elsewhere on the site fails that vehicle instead of m
 The one exception is a redirect to the same page with `?brandType=aftermarket`: the site sells only
 aftermarket parts for that vehicle (another brand), so it is `no_catalog`, not a failure (2026-10-13).
 Sites seen moved so far: §0.
+
+Discovery rewrites `page_url` only for vehicles the new site still lists, so a site move or a slug rename
+leaves queue rows behind (2026-12-10, issue `docs/issues/2026_12_10_parts_direct_gm_volvo_mazda_stale_queue_rows.md`
+at the gyopart root):
+- A queue row on another host is fetched on the config's host (same `/v-…` path), and the car is written
+  with that URL. Mazda's 2024 rows kept `www.mazdapartsdirect.com`, whose challenge never clears.
+- A vehicle that redirects to its own model page (`/v-2023-volvo-xc40` or the year picker
+  `/v-mazda-mx-30-ev`), or answers "Page Not Found", is `VehicleGone`: failed, but on a 25-in-a-row
+  streak of its own, so a batch of renamed slugs no longer ends every run at five.
 
 ### 3.7 Running under scrape-job-manager
 
