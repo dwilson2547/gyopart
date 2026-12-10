@@ -104,6 +104,26 @@ def test_recharge_model_page_is_gone_too():
         u.crawl(target(url))
 
 
+def test_redirect_to_the_model_year_picker_is_gone():
+    # Prod's 2024 MX-30 EV row, moved onto the new store, lands on the model's years page (2026-12-10).
+    url = MAZDA + "/v-2024-mazda-mx-30-ev--base--electric"
+    u = updater(MAZDA, {url: "years page"}, final_urls={url: MAZDA + "/v-mazda-mx-30-ev"})
+    with pytest.raises(VehicleGone):
+        u.crawl(target(url))
+
+
+@pytest.mark.parametrize("final,wanted,gone", [
+    ("/v-2023-volvo-xc40", "/v-2023-volvo-xc40--b4-ultimate--2-0l-l4-mild-hybrid-ev-gas-mhev", True),
+    ("/v-mazda-mx-30-ev", "/v-2024-mazda-mx-30-ev--base--electric", True),
+    ("/v-mazda-mx-30", "/v-2024-mazda-mx-30-ev--base--electric", False),   # another model
+    ("/v-2024-mazda-mx-30-ev", "/v-2024-mazda-mx-30-ev", False),           # not a vehicle page
+    ("", "/v-2024-mazda-mx-30-ev--base--electric", False),                 # homepage
+    ("/v-2023-volvo-xc40-recharge", "/v-2023-volvo-xc40--core--x", False),  # a longer model name
+])
+def test_is_model_page(final, wanted, gone):
+    assert scraper_v2._is_model_page(final, wanted) is gone
+
+
 def test_redirect_elsewhere_is_still_a_plain_move():
     url = VOLVO + "/v-2023-volvo-xc40--b4-ultimate--2-0l-l4-mild-hybrid-ev-gas-mhev"
     u = updater(VOLVO, {url: "x"}, final_urls={url: VOLVO + "/v-2023-volvo-xc4"})  # a prefix, not the model

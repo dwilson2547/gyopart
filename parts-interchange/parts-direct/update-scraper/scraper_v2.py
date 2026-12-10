@@ -15,6 +15,7 @@ import io
 import mimetypes
 import os
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -188,6 +189,17 @@ def _path(url: str) -> str:
     return urlparse(url or "").path.rstrip("/")
 
 
+def _is_model_page(final: str, wanted: str) -> bool:
+    """final (a path) is the model page of the vehicle page wanted: where the site sends a vehicle it no
+    longer lists. Volvo answers with the year's model page (/v-2023-volvo-xc40 for
+    /v-2023-volvo-xc40--b4-…), Mazda with the model's year picker (/v-mazda-mx-30-ev for
+    /v-2024-mazda-mx-30-ev--base--electric, 2026-12-10)."""
+    model = wanted.split("--", 1)[0]
+    if not final or model == wanted:
+        return False
+    return final in (model, re.sub(r"^/v-\d{4}-", "/v-", model))
+
+
 def _on_site(url: str, base_url: str) -> str:
     """url on base_url's host. Queue rows seeded from the 2024 scrape can keep a site's old domain, and
     discovery rewrites only the vehicles it lists: Mazda's moved from www.mazdapartsdirect.com (Cloudflare
@@ -226,8 +238,8 @@ class VehicleMoved(Exception):
 
 
 class VehicleGone(VehicleMoved):
-    """The vehicle's page no longer exists: it redirects to its own model page, or the site answers
-    'Page Not Found'. The site renamed the trim/engine slug and discovery queued the new URL (Volvo 2023:
+    """The vehicle's page no longer exists: it redirects to its own model page (_is_model_page), or the
+    site answers 'Page Not Found'. The site renamed the trim/engine slug and discovery queued the new URL (Volvo 2023:
     …--2-0l-l4-mild-hybrid-ev-gas-mhev became …--2-0l-l4-electric-gas). Failed like any move, but counted
     on its own streak (MAX_CONSECUTIVE_GONE): five stale ones in a row ended every Volvo run within
     minutes, Nov-Dec 2026."""
@@ -694,7 +706,7 @@ class UpdaterV2:
             raise NotOem()
         final, wanted = _path(self.last_final_url), _path(t.page_url)
         if final != wanted:
-            if final and wanted.startswith(final + "--"):  # /v-2023-volvo-xc40--b4-… → /v-2023-volvo-xc40
+            if _is_model_page(final, wanted):
                 raise VehicleGone(f"redirected to its model page {self.last_final_url}")
             raise VehicleMoved(f"redirected to {self.last_final_url}")
         categories = self.parser.parse_cached_page(page, PageType.CATEGORIES)
@@ -707,8 +719,9 @@ class UpdaterV2:
             try:
                 src = self.get_page(cat["url"])  # any other failed category page fails the whole vehicle
             except PageNotFound:
-                # The site links categories that don't exist: every 2026 Silverado 1500 lists a dead
-                # electrical--fuse-relay next to the working electrical--fuse-and-relay (2026-12). One dead
+                # The site links categories that don't exist: 2026 Silverado 1500 trims list dead
+                # electrical--fuse-relay (next to the working electrical--fuse-and-relay),
+                # automatic-transaxle--case-related-parts and body--glass-side-door (2026-12-01). One dead
                 # link used to fail the vehicle after ~17 min of fetching; five such ended every GM run.
                 dead.append(cat["url"])
                 if len(dead) > MAX_DEAD_CATEGORY_SHARE * len(categories):
