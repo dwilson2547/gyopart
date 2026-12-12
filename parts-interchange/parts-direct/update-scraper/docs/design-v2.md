@@ -373,7 +373,9 @@ env, which the pool overrides).
   downscales `preview` and `thumb`, whose file names are unrelated hashes. Downloaded inline and one at a time
   they left the browser idle for minutes per part, so a vehicle's images are collected during the crawl
   and fetched 8 at a time after its pages.
-- Only `main` is downloaded (user, 2026-12-11; built 2026-12-11 on the dev branch, not deployed): the other two
+- Only `main` is downloaded (user, 2026-12-11; ✅ dev 2026-12-11, image `1880a8d8e1a5`: a VW run's first vehicle
+  wrote 34 stored rows and 52 URL-only ones, its 16 new parts' pictures served as large/medium/small sets by
+  gyopart-api; not in prod): the other two
   cost a request each for pixels `main` already has. They are still written as image rows, by URL, with
   `bucket_path` NULL and `saved = false`: gyopart-api reads a part's pictures as large → medium → small rows in
   id order, and the site shows the CDN URLs (`preview` in the part page's grid, `main` in its lightbox).
