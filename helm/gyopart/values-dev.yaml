@@ -214,7 +214,7 @@ scraping:
     # DB queue, so items per run vary with what is due — no zero/drop checks. Browser is its own browserless
     # sidecar (headed, scraping.browserSidecar); all site traffic goes through the VPN proxy.
     parts-direct:
-      image: dwilson2547/gyopart-scraper-parts-direct@sha256:4c7730f44ba6832536aab7e2fef7eea17ba0ef0ef2855595fc1554cd1ef408b7
+      image: dwilson2547/gyopart-scraper-parts-direct@sha256:1880a8d8e1a56d91467a45ade294c7a4adc753b805fbac284be0d4a16818109a
       database: parts-interchange
       browserSidecar: true
       # Dev runs only prove a site works before it ships to prod (user, 2026-10-16); the scraper stops gracefully
