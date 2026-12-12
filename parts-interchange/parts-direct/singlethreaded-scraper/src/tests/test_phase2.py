@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, inspect
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-PARTS_DB_URL = "postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange"
+PARTS_DB_URL = os.environ.get("PARTS_DATABASE_URL", "postgresql://scrapestack@localhost:5433/parts_interchange")
 
 
 @pytest.fixture(scope="session")

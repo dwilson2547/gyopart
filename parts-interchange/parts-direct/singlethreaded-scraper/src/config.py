@@ -17,7 +17,7 @@ class Config:
 
     PARTS_DATABASE_URL: str = os.environ.get(
         "PARTS_DATABASE_URL",
-        "postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange",
+        "postgresql://scrapestack@localhost:5433/parts_interchange",
     )
 
     REMOTE_EXECUTOR: str = os.environ.get("remote_executor", "http://localhost:4444/wd/hub")

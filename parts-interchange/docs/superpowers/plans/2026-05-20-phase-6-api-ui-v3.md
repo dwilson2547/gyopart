@@ -927,7 +927,7 @@ Actually: 19 PASSED (8 + 6 + 5).
 
 ```bash
 cd /home/daniel/documents/workspace/gyopart/gyopart-api
-PARTS_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange" \
+PARTS_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/parts_interchange" \
 INVENTORY_API_URL="http://localhost:8000" \
   uvicorn src.main:app --port 8200 2>&1 &
 sleep 3
@@ -1498,7 +1498,7 @@ VITE_API_BASE_URL=http://localhost:8200 npm run dev
 Start gyopart-api first:
 ```bash
 cd /home/daniel/documents/workspace/gyopart/gyopart-api
-PARTS_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange" \
+PARTS_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/parts_interchange" \
 INVENTORY_API_URL="http://localhost:8000" \
   uvicorn src.main:app --port 8200
 ```
@@ -1753,7 +1753,7 @@ export default function App() {
 Terminal 1 — gyopart-api:
 ```bash
 cd /home/daniel/documents/workspace/gyopart/gyopart-api
-PARTS_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange" \
+PARTS_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/parts_interchange" \
 INVENTORY_API_URL="http://localhost:8000" \
   uvicorn src.main:app --port 8200
 ```

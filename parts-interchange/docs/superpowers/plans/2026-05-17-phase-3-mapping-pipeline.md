@@ -26,8 +26,8 @@
 - `common/models.py` — `Location`, `Vehicle` (with `car_id`/`car_id_resolved`/`car_id_method`/`car_id_confidence`), `MappingRule`, `MappingDiscrepancy`, `ScrapeRun`
 - `common/db.py` — `get_engine(url=None)`, `get_session(engine)`
 - Alembic migration `0001` — `locations`, `vehicles`, `mapping_rules`, `mapping_discrepancies`, `scrape_runs` all created
-- `JUNKYARD_DATABASE_URL=postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/junkyard_inventory`
-- `PARTS_DATABASE_URL=postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange`
+- `JUNKYARD_DATABASE_URL=postgresql://scrapestack:<password>@localhost:5433/junkyard_inventory`
+- `PARTS_DATABASE_URL=postgresql://scrapestack:<password>@localhost:5433/parts_interchange`
 - rapidfuzz 3.14.3 and requests 2.32.5 are installed in the active Python env
 
 ---
@@ -188,7 +188,7 @@ def downgrade() -> None:
 
 ```bash
 cd web_scrapers/junkyard_inventory_scrapers
-JUNKYARD_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/junkyard_inventory" \
+JUNKYARD_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/junkyard_inventory" \
   alembic upgrade head
 ```
 
@@ -1538,8 +1538,8 @@ Expected: all non-integration tests PASS
 - [ ] **Step 8.3: Run integration tests against local Postgres**
 
 ```bash
-JUNKYARD_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/junkyard_inventory" \
-PARTS_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange" \
+JUNKYARD_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/junkyard_inventory" \
+PARTS_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/parts_interchange" \
 python -m pytest tests/test_mapping_pipeline.py -v -k "integration"
 ```
 
