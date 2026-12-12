@@ -73,7 +73,7 @@ scraping:
     # at most 2 runs per proxy, MEGA 1; infra/cluster-config/vpn/proxypool.yml), written into VPN_PROXY_URL.
     # Concurrency 5 = one run per exit (user, 2026-12-10); was 4 runs sharing one Nord exit.
     parts-direct:
-      image: dwilson2547/gyopart-scraper-parts-direct@sha256:92614e66beb4df18b966b0f5da9e9a75e2b4a0a7431e87bd2a92376e6bac534e
+      image: dwilson2547/gyopart-scraper-parts-direct@sha256:1880a8d8e1a56d91467a45ade294c7a4adc753b805fbac284be0d4a16818109a
       database: parts-interchange
       browserSidecar: true
       timeout: 8h
