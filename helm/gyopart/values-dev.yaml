@@ -214,7 +214,7 @@ scraping:
     # DB queue, so items per run vary with what is due — no zero/drop checks. Browser is its own browserless
     # sidecar (headed, scraping.browserSidecar); all site traffic goes through the VPN proxy.
     parts-direct:
-      image: dwilson2547/gyopart-scraper-parts-direct@sha256:92614e66beb4df18b966b0f5da9e9a75e2b4a0a7431e87bd2a92376e6bac534e
+      image: dwilson2547/gyopart-scraper-parts-direct@sha256:1880a8d8e1a56d91467a45ade294c7a4adc753b805fbac284be0d4a16818109a
       database: parts-interchange
       browserSidecar: true
       # Dev runs only prove a site works before it ships to prod (user, 2026-10-16); the scraper stops gracefully
@@ -224,8 +224,12 @@ scraping:
       policy:
         spacing: {min: 2m, jitter: 3m}
         retry: {attempts: 3, backoff: {initial: 15m, factor: 2, max: 1h}}
+      # Each run takes one exit from the cluster's VPN ProxyPool (4 NordVPN + 1 MEGA, infra/cluster-config/vpn/
+      # proxypool.yml), written into VPN_PROXY_URL; dev runs count against the same per-proxy caps as prod.
+      proxy: {pool: vpn, env: [VPN_PROXY_URL]}
       env:
-        - {name: VPN_PROXY_URL, value: "http://nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118"}
+        # Overridden per run by the proxy pool above. MEGA was proven for parts-direct in dev 2026-12-10.
+        - {name: VPN_PROXY_URL, value: "http://megavpn-proxy-entrypoint.vpn.svc.cluster.local:8118"}
         - {name: NO_PROXY, value: ".svc.cluster.local,.cluster.local,localhost,127.0.0.1"}
         - {name: BROWSERLESS_URL, value: "ws://localhost:3000/chromium"}
       resources:

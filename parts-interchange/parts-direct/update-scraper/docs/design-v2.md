@@ -25,6 +25,8 @@ Replace the JSON state files with database writes and a work queue; add outage h
   office hours come back only if blocks show up. The night window also kept runs out of the sites'
   maintenance (2024: Mopar 00:12–04:53 local); v2 stops on a maintenance page without caching it and the
   operator retries (exit 75), so the cost is night-time TempFail runs, never bad data. Watch for those.
+  ✅ 2026-12-10 (user): concurrency 5, each run on its own VPN exit from scrape-job-manager's ProxyPool
+  `vpn` (§3.8); operator `maxConcurrentRuns` 10.
   8h × ~18 sites with a backlog exceeds 4 × 24h, so the pool runs OverCommitted (~12 sites a day, the rest
   first the next day) until 12 or fewer sites have work.
 - Jobs (smoke-tested 2026-10-11: homepage through Cloudflare, a vehicle's categories, a category's parts):
@@ -126,7 +128,7 @@ vehicle can be known before it has data:
 | `id`, `manufacturer_id` | |
 | `year`, `make`, `model`, `trim`, `engine` | the site's select values (what the picker returned) |
 | `page_url` | where to scrape it on the current site |
-| `status` | `pending` · `done` · `no_catalog` · `failed` |
+| `status` | `pending` · `done` · `no_catalog` · `failed` · `gone` (since 2026-12-10, §3.6) |
 | `car_id` → `car.id` | set once a car row exists |
 | `last_scraped_at`, `attempts`, `last_error` | |
 | unique `(manufacturer_id, year, make, model, trim, engine)` | |
@@ -154,9 +156,14 @@ One run = one browser session working the queue until a time budget is spent:
 2. **Discovery**, at most once per `discovery_interval` (✅ 90 days per manufacturer, user 2026-10-11 —
    the vehicle list rarely changes): run the
    tree builder for `years_to_refresh` recent years and insert unknown vehicles as `pending`.
-3. **Claim targets** in order: `pending`, then `failed` with backoff, then `done` older than
-   `refresh_after` (180 days) when refresh is on. ✅ Refresh is off for every site since 2026-12-10
-   (user: fill the dataset, don't re-scrape what's stored); Mopar was the last with it on.
+3. **Claim targets** in order: `pending`, then `failed` with backoff, then **recheck**, then `done` older
+   than `refresh_after` (180 days) when refresh is on. ✅ Refresh is off for every site since 2026-12-10
+   (user: fill the dataset, don't re-scrape what's stored); Mopar was the last with it on. Recheck runs
+   with refresh off too: the site's newest two model years fill in over months (user, 2026-12-10), so
+   their empty vehicles (`no_catalog`, or `done` with no parts) are claimed again once their last scrape
+   is older than `recheck_days` (30, chosen when built; ScrapeJob params `recheck_days`, `recheck_years`),
+   and their vehicle and category pages are read again from the site rather than from webcache once
+   older than that. `gone` rows are never claimed.
 4. **Scrape one vehicle** with the existing per-car crawl (categories → diagrams → parts, through
    webcache/imgcache), collecting everything in memory. **A part's page is read at most once:** part
    numbers this manufacturer already has with a title are linked without reading their page, matched on
@@ -189,19 +196,35 @@ written to webcache, and a webcache hit that fails validation is deleted (alread
 
 | Condition | Action | Exit |
 |---|---|---|
-| maintenance page, Cloudflare challenge that doesn't clear | stop the run at once; the in-flight vehicle stays `pending` | 75 (operator retries later) |
-| one page times out or answers 5xx | retry after 30 s and 2 min, then skip it: a part is recorded `skipped`, a category/vehicle page fails that vehicle; continue | — |
-| 5 pages in a row still failing that way | stop the run; the in-flight vehicle stays `pending` | 75 |
-| 403 / 429 | stop the run | 65 (blocked: no quick retry; counts toward suspension) |
+| maintenance page or a Cloudflare challenge that doesn't clear, a 403, or a redirect to another domain, on one vehicle's pages | **site check** (below): the site reads normally → that vehicle `failed`, continue; it doesn't → stop, the vehicle stays `pending` | 75 unavailable, 65 blocked / moved / changed |
+| 429 | stop the run at once (it is about the run's request rate, never one vehicle) | 65 |
+| the same at session start, or the VPN down | stop the run | 75 (65 blocked / moved) |
+| one page times out, answers 5xx or a `net::ERR_*` (since 2026-12-10) | retry after 30 s and 2 min, then skip it: a part is recorded `skipped`, a category/vehicle page fails that vehicle; continue | — |
+| 5 pages in a row still failing that way | as a challenge on one vehicle: site check | 75 |
 | a category page answers 404 / "Page Not Found" (a dead link the site lists) | skip that category; more than 10% of a vehicle's categories dead fails the vehicle (2026-12-10) | — |
-| one vehicle's page fails to parse | target `failed` + `last_error`; continue | — |
-| a vehicle's page is gone: 404 / "Page Not Found", or a redirect to its own model page | target `failed` (`VehicleGone`); counted on its own streak | — |
-| 5 consecutive vehicle failures (gone vehicles not counted) | stop the run | 65 |
-| 25 consecutive gone vehicles: the site itself changed | stop the run | 65 |
+| one vehicle's page fails to parse; a vehicle page without a category list; every category page of a vehicle unreadable (no category name) | target `failed` + `last_error`; continue | — |
+| a vehicle's page is gone or leads to another vehicle page (§3.6) | target `gone`; continue | — |
+| a vehicle's URL leads off the vehicle pages (homepage, login, region page) | target `failed` (retried with backoff: a hiccup, not a dropped vehicle) | — |
+| a real page with no categories, the sidebar still there (accessories only) | target `no_catalog`; continue | — |
+| streaks since the last vehicle written with parts: 5 failed, 25 gone, 10 empty (`no_catalog` or written without parts) | site check: reads normally → continue, that streak's limit doubles; it doesn't → stop | 65 (75 if the site is unavailable) |
 | `SCRAPE_DEADLINE` reached / queue empty | normal stop | 0 |
 
 This is the rule the 2024 scrape lacked: an outage page cost seconds and a real vehicle hours, so the
 scraper "finished" 3,277 vehicles in under five hours during one maintenance window.
+
+**Site check (2026-12-10).** Is it the site, or the rows? Before a stop caused by one vehicle or a streak,
+the run reads the homepage and up to three recently scraped vehicles with parts (latest per model), live
+(never from webcache): a vehicle page must stay put and list categories, and one of its first three
+category pages must list parts. The homepage and any one of those vehicles fine: the trouble is in the
+rows (one renamed reference vehicle must not read as a changed site). Otherwise the run stops, as it always
+did, and every row recorded `gone` or empty since the last vehicle with parts goes back to `pending` (a
+changed site can read as a mix of empty, gone and failed vehicles). At most 10 checks a run (then it stops
+as 75). With no vehicle that has parts yet (a new site), a challenge or block stops as it used to (75 / 65),
+and so do failed and gone streaks (65); an empty streak carries on, since a new site's newest years,
+scraped first, can all be empty. Until then a vehicle handed back by a stop was claimed first by the next run and stopped it again
+(Mazda's old-domain row: 9 runs in the 30 days to 2026-12-10), and five stale rows in a row ended 12 runs in 30 days.
+The empty streak is the guard for a markup change, which would otherwise read every vehicle as having
+nothing to sell, and with refresh off no `no_catalog` or `done` row is looked at again.
 
 ### 3.5 Writing a vehicle
 
@@ -231,8 +254,9 @@ differing between sites (e.g. trim spelled differently) would create new lookup 
 the cost of a site move, handled when it happens.
 
 Guards (built 2026-10-11, after Audi's redirect was misread as "no catalogue"): a navigation that lands
-on another domain stops the run as broken (exit 65, "site moved"), so the job degrades and emails; a
-vehicle URL that redirects elsewhere on the site fails that vehicle instead of marking it `no_catalog`.
+on another domain stops the run as broken (exit 65, "site moved"; since 2026-12-10 after a site check, so
+one vehicle's off-site redirect fails only that vehicle), so the job degrades and emails; a vehicle URL
+that redirects elsewhere on the site is never `no_catalog` (`gone` since 2026-12-10, below).
 The one exception is a redirect to the same page with `?brandType=aftermarket`: the site sells only
 aftermarket parts for that vehicle (another brand), so it is `no_catalog`, not a failure (2026-10-13).
 Sites seen moved so far: §0.
@@ -243,8 +267,13 @@ at the gyopart root):
 - A queue row on another host is fetched on the config's host (same `/v-…` path), and the car is written
   with that URL. Mazda's 2024 rows kept `www.mazdapartsdirect.com`, whose challenge never clears.
 - A vehicle that redirects to its own model page (`/v-2023-volvo-xc40` or the year picker
-  `/v-mazda-mx-30-ev`), or answers "Page Not Found", is `VehicleGone`: failed, but on a 25-in-a-row
-  streak of its own, so a batch of renamed slugs no longer ends every run at five.
+  `/v-mazda-mx-30-ev`), or anywhere else on the site (Mercedes' renamed trims lead to the new trim's page),
+  or answers "Page Not Found", or shows the model's "Trims & Engines" picker at its own URL (canonical
+  link = the model page: Subaru's 2023 Solterra and Infiniti's 2022 Q50 under old engine slugs, recorded
+  as `no_catalog` until 2026-12-10) is **`gone`**: never claimed again, and back to `pending` if discovery
+  lists that same vehicle again. Until 2026-12-10 these were `failed` and came back every 7 days, back to
+  back. A real vehicle with nothing to sell is told apart by its category sidebar (accessories only) and
+  having no canonical link (✅ GM 2027 Enclave, Audi 2026 Q5 pages, 2026-12-10).
 
 ### 3.7 Running under scrape-job-manager
 
@@ -261,10 +290,10 @@ at the gyopart root):
   contract; result payload `{"items": vehicles_scraped, "new": …, "updated": …}`.
 - **Several manufacturers at once** (✅ user ran 3–5 parts-direct scrapers concurrently in the past,
   each slow): every manufacturer is its own site, so the parts-direct `Scraper` gets
-  `policy.concurrency: 4` (✅ prod) — up to four manufacturer jobs in parallel, one session per site.
-  Per-site pacing stays with request-auth's per-domain permits. The operator's global
-  `maxConcurrentRuns` is 6 in prod (✅). Runs are capped at 3h so four slots rotate through every site
-  with work inside the 17h window.
+  `policy.concurrency: 5` (✅ prod since 2026-12-10; 4 before) — up to five manufacturer jobs in
+  parallel, one session per site, each through its own VPN exit (§3.8). Per-site pacing stays with
+  request-auth's per-domain permits. The operator's global `maxConcurrentRuns` is 10 in prod (✅,
+  shared with the junkyard scrapers). Runs are capped at 8h, round the clock (§0).
 - `health.minItems: 0` — a run that only refreshed nothing because the site was down exits 75 instead,
   so zero items on exit 0 means "queue empty", which is fine.
 - Browser (⬜ planned, branch `browserless-sidecar`; deploy 2026-10-13 off-hours): a browserless 2.57
@@ -281,11 +310,21 @@ at the gyopart root):
 
 ### 3.8 Network: all site traffic through the VPN
 
-✅ user requirement, 2026-10-11. The cluster's VPN is an HTTP proxy, Service
-`nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118` (✅ `infra/cluster-config/vpn/deployment.yml`,
-one replica — every concurrent job shares one exit IP).
+✅ user requirement, 2026-10-11. The cluster's VPN exits are HTTP proxies in namespace `vpn`, and the
+scraper reads the one to use from `VPN_PROXY_URL`.
 
-- **Browser:** Playwright `launch(proxy={"server": "http://nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118"})`.
+✅ Since 2026-12-10 each run gets its own: the `parts-direct` Scraper names scrape-job-manager's
+ProxyPool `vpn` (`proxy: {pool: vpn, env: [VPN_PROXY_URL]}`), and the operator writes one proxy's URL
+into `VPN_PROXY_URL` per attempt, the least busy one with room. The pool
+(`infra/cluster-config/vpn/proxypool.yml`) is the four NordVPN proxies
+`nordvpn-proxy-N.nordvpn-proxy.vpn.svc.cluster.local:8118` (each with its own share of US cities) and
+the MEGA VPN proxy, at most 2 runs per proxy (MEGA 1), counted with dev runs. A run keeps its proxy for
+the whole attempt; nothing load-balances across exits, because Cloudflare's clearance cookie is tied to
+the exit IP. The run's proxy is in `SCRAPE_PROXY` and in scrape-job-manager's run history. Before that,
+every concurrent job shared one exit (`nordvpn-proxy-entrypoint`, still the value in the Scraper's own
+env, which the pool overrides).
+
+- **Browser:** Playwright `launch(proxy={"server": VPN_PROXY_URL})`.
   With browserless over CDP the proxy is a browser launch flag instead, so a bundled Chromium is the
   simpler fit (resolves the §3.7 browser question in its favour).
 - **`requests` calls** (✅ image downloads in `save_image`, the tree builder's picker AJAX): through
@@ -297,8 +336,9 @@ one replica — every concurrent job shares one exit IP).
   run also checks positively: the exit IP through the proxy must be a real IP and differ from the
   direct (home) IP; repeated every 50 vehicles, and the run exits 75 if it fails. (NordVPN's
   `vpn/check/full` endpoint now only answers `{"status": "deprecated"}`, ✅ 2026-10-11.)
-- **Exit rotation:** the proxy moves to a different server every 20 min (`ROTATE_CRON`, nordvpn-proxy
-  `e02dd66`), picked from NordVPN's top 20 recommendations; a reconnect took about 5 s (✅ 56 rotations,
+- **Exit rotation:** each proxy moves to a different server every 20 min (`ROTATE_CRON`, nordvpn-proxy
+  `e02dd66`); since 2026-12-10 a Nord proxy picks a random US city in its share, other than the last
+  (`CITIES`, nordvpn-proxy `096ff13`; NordVPN's top 20 recommendations before were all one city); a reconnect took about 5 s (✅ 56 rotations,
   2026-10-29/30). Before that the exit changed only when the tunnel died, and one IP lasted days until
   Cloudflare banned it (`docs/issues/2026_10_29_parts_direct_cloudflare_ban_one_vpn_exit.md`). A proxy error mid-run, or a failed check, polls the check every 15 s for
   up to 3 min and retries the page; only a proxy still down after that exits 75. The homepage at session
@@ -329,9 +369,20 @@ one replica — every concurrent job shares one exit IP).
 
 ### 3.8b Images
 
-- A part page lists up to 8 product images in 3 sizes (✅ a 2026 page). Downloaded inline and one at a time
+- A part page lists up to 8 product pictures, each in 3 sizes (✅ a 2026 page): `main`, the largest, and its
+  downscales `preview` and `thumb`, whose file names are unrelated hashes. Downloaded inline and one at a time
   they left the browser idle for minutes per part, so a vehicle's images are collected during the crawl
   and fetched 8 at a time after its pages.
+- Only `main` is downloaded (user, 2026-12-11; ✅ dev 2026-12-11, image `1880a8d8e1a5`: a VW run's first vehicle
+  wrote 34 stored rows and 52 URL-only ones, its 16 new parts' pictures served as large/medium/small sets by
+  gyopart-api; not in prod): the other two
+  cost a request each for pixels `main` already has. They are still written as image rows, by URL, with
+  `bucket_path` NULL and `saved = false`: gyopart-api reads a part's pictures as large → medium → small rows in
+  id order, and the site shows the CDN URLs (`preview` in the part page's grid, `main` in its lightbox).
+  `bucket_path` NULL means we keep no copy of that image. Rows written earlier keep their `bucket_path`, and
+  the preview and thumb objects already in the bucket stay (user, 2026-12-11).
+- When the site serves pictures from our bucket, the smaller sizes come from a self-hosted resizing proxy in
+  front of it (e.g. imgproxy) making them from `main`, not from stored copies (user, 2026-12-11; planned).
 - Image downloads take request-auth permits like page fetches, so they are paced, backed off and visible
   in its panel. The image CDNs need a larger pool than the default 1, configured in request-auth
   (✅ dev and prod, 2026-10-11): `cdn-product-images.revolutionparts.io`,
@@ -439,11 +490,13 @@ then tuned through request-auth's permit rate for that domain rather than by add
 
 ## 6. Open questions
 
-- Brand-new models start sparse (the 2026 Mini Cooper lists accessories only) and, with refresh off,
-  won't be revisited: refresh current/next model-year vehicles sooner (e.g. 30 days)? ⬜ proposed, not
-  decided.
+- ~~Brand-new models start sparse and, with refresh off, won't be revisited~~ — decided 2026-12-10: the
+  newest two model years' empty vehicles are rechecked (§3.3 step 3).
 - An image sweep job draining `image.saved = false` (images still in flight at a stop, CDN failures, the
-  2024 backlog) — agreed for later (user, 2026-10-11).
+  2024 backlog) — agreed for later (user, 2026-10-11). It skips rows with no `bucket_path` (URL-only sizes,
+  §3.8b). Rows from before 2026-12-11, the 2024 bulk load included, have a `bucket_path` whatever their size;
+  their previews and thumbs can be told from `main` only by position (each part's rows in threes, as
+  gyopart-api reads them).
 - First-run discovery on the big sites (GM, Ford) may need more than one 3h run; it resumes, but
   measure.
 - Whether `CachedParser` changes need to be shared with the single-threaded scraper (currently the

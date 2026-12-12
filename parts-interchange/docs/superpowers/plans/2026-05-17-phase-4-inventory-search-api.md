@@ -652,7 +652,7 @@ pip install -r requirements.txt
 
 ```bash
 cd /home/daniel/documents/workspace/junkyard_platform
-JUNKYARD_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/junkyard_inventory" \
+JUNKYARD_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/junkyard_inventory" \
   uvicorn inventory_api.main:app --port 8100 --reload
 ```
 

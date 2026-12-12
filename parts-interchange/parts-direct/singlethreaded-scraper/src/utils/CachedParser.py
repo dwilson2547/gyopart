@@ -110,9 +110,11 @@ class CategoryPageParser(CachedPageParser):
 
         subcategory_link_objs = soup.select(self.SUBCATEGORY_LINKS_SELECTOR)
         
-        subcategory_links = [x['href'] for x in subcategory_link_objs]
+        # A link without an href, or an absolute one, must not fail the vehicle (2026-12-10 hardening).
+        subcategory_links = [x.get('href') or '' for x in subcategory_link_objs]
         # Create dict and filter page references
-        subcategory_links = [{'url': self.base_url + x, 'done': False} for x in subcategory_links if x[0] != '#']
+        subcategory_links = [{'url': x if x.startswith('http') else self.base_url + x, 'done': False}
+                             for x in subcategory_links if x and x[0] != '#']
 
         return subcategory_links
 
@@ -186,17 +188,21 @@ class DiagramPageParser(CachedPageParser):
 
         for row in part_rows:
             part_number_link = row.select_one('.product-details-col .product-partnum a')
+            if not part_number_link or not part_number_link.get('href') or not part_number_link.text.strip():
+                continue  # a row without a part link (e.g. no longer sold): skip it, not the vehicle
             part_number = part_number_link.text.strip()
             part_link = part_number_link['href']
             related_parts.append({'part_number': part_number, 'url': self.base_url + part_link if self.base_url not in part_link else part_link})
-        
+
         return related_parts
 
     def _parse_group_parts(self, diagram_group: Tag, sub_cat_name: str, base_car_url: str, category_page_url: str):
         part_diagram_img = diagram_group.find('img', {'class': 'parts-diagram'})
         part_list = []
+        # Lazy-loaded images carry the address in data-src.
+        part_diagram_url = (part_diagram_img.get('src') or part_diagram_img.get('data-src')) if part_diagram_img else None
 
-        if not part_diagram_img:
+        if not part_diagram_url:
             print('Part diagram not found, skipping')
             return {
                 'img': '',
@@ -208,13 +214,12 @@ class DiagramPageParser(CachedPageParser):
                 'skipped': True,
                 'parts': {}
             }, part_list
-        part_diagram_url = part_diagram_img['src']
         part_diagram_name = self._get_file_name(part_diagram_url)
 
         diagram = {
             'img': part_diagram_name,
             'img_url': part_diagram_url,
-            'alt_text': part_diagram_img['alt'],
+            'alt_text': part_diagram_img.get('alt', ''),
             'category_name': sub_cat_name,
             'base_car_url': base_car_url,
             'category_link': category_page_url,
@@ -223,9 +228,16 @@ class DiagramPageParser(CachedPageParser):
 
         part_rows = diagram_group.select('.all-parts-table-container .catalog-product')
 
+        unreadable = 0
         for row in part_rows:
-            diagram_reference_code = row.select_one('.reference-code-col').text
+            # One odd row (no part link, no reference cell) used to fail the whole vehicle, on every retry
+            # from the cached page: skip and count it instead (2026-12-10 hardening).
+            reference_cell = row.select_one('.reference-code-col')
             part_num_link = row.select_one('.product-details-col .product-partnum a')
+            if not part_num_link or not part_num_link.get('href') or not part_num_link.text.strip():
+                unreadable += 1
+                continue
+            diagram_reference_code = reference_cell.text if reference_cell else ''
             part_num = part_num_link.text.strip()
 
             if diagram_reference_code in diagram['parts']:
@@ -234,6 +246,8 @@ class DiagramPageParser(CachedPageParser):
                 diagram['parts'][diagram_reference_code] = [part_num]
             part_list.append({'part_number': part_num, 'url': self.base_url + part_num_link['href'] if self.base_url not in part_num_link['href'] else part_num_link['href']})
 
+        if unreadable:
+            print(f'  skipped {unreadable} part row(s) without a part link in {sub_cat_name}')
         return diagram, part_list
 
     def _get_file_name(self, url: str):
@@ -254,8 +268,15 @@ class PartPageParser(CachedPageParser):
 
         product_data = soup.find('script', {'id': 'product_data'})
 
+        parsed_data = None
         if product_data:
-            parsed_data = json.loads(product_data.text)
+            try:
+                parsed_data = json.loads(product_data.text)
+            except ValueError:
+                parsed_data = None  # malformed: recorded as a skipped part below, not a failed vehicle
+            if not isinstance(parsed_data, dict):
+                print('Part parsing failed, product_data is not a JSON object')
+                return {'title': '', 'images': [], 'details': {}, 'fitment': [], 'skipped': True}
         elif soup.find('script', id=re.compile(r'^react-island-props-product_offer')):
             parsed_data = self._parse_react_islands(soup)
         else:

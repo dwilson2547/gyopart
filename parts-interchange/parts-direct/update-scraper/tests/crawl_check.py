@@ -30,7 +30,7 @@ def main():
     cache = json.load(open(os.path.join(a.data_dir, "webcache.json")))
     served = {"n": 0}
 
-    def get_page(url):
+    def get_page(url, **_kw):
         f = cache.get(url)
         if not f:
             raise PageRetrievalError(f"not in local cache: {url}")

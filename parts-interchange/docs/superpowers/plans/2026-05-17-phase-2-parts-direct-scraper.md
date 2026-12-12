@@ -12,7 +12,7 @@
 - Webcache service: `WEBCACHE_URL` env var, default `http://webcache.scrapestack.local`
 - Imgcache service: `IMGCACHE_URL` env var, default `http://imgcache.scrapestack.local`
 - Request auth: `REQUEST_AUTH_SERVER_URL` env var, default `request-auth-server.scrapestack.local:9000`
-- Parts interchange DB: `PARTS_DATABASE_URL` env var, default `postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange`
+- Parts interchange DB: `PARTS_DATABASE_URL` env var, default `postgresql://scrapestack:<password>@localhost:5433/parts_interchange`
 - Client name for caching: `"parts_direct"`
 - Imgcache bucket: `"parts-direct"`
 - Cache max age: 30 days (2_592_000 seconds)
@@ -137,7 +137,7 @@ import pytest
 from sqlalchemy import create_engine, inspect, text
 
 
-PARTS_DB_URL = "postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/parts_interchange"
+PARTS_DB_URL = "postgresql://scrapestack:<password>@localhost:5433/parts_interchange"
 
 
 @pytest.fixture(scope="session")
@@ -1450,7 +1450,7 @@ Expected: All tests PASS. The test that checks for scrape_run table existence re
 
 ```bash
 cd /home/daniel/documents/workspace/web_scrapers/junkyard_inventory_scrapers
-JUNKYARD_DATABASE_URL=postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/junkyard_inventory \
+JUNKYARD_DATABASE_URL=postgresql://scrapestack:<password>@localhost:5433/junkyard_inventory \
     python3 -m pytest tests/ -v
 ```
 

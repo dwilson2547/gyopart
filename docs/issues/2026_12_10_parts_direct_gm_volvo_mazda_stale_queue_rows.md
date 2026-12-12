@@ -1,7 +1,7 @@
 # parts-direct gm, volvo and mazda: stale queue rows and dead links ended every run
 
-**Date:** 2026-12-10 · **Status:** fixed in gyopart `597dc2f` + `ce304b4` (dev image `6c9ae66fe0e6`);
-prod retest pending
+**Date:** 2026-12-10 · **Status:** fixed in gyopart `597dc2f` + `ce304b4` (prod image `6c9ae66fe0e6`, main
+`e053a08`); proven in prod on all three sites 2026-12-10
 
 ## Symptom
 
@@ -52,10 +52,29 @@ Tests: `update-scraper/tests/test_dead_links.py`. Design: `update-scraper/docs/d
 
 ## Verification
 
-- Dev (`parts-direct-mazda`, 2026-12-10): ⚠ in progress. Dev's queues have none of these rows: gm and
-  volvo are all `done`, and mazda's 845 old-domain rows are `done` with refresh off. The dev run proves
-  only that the image runs; the failing paths are proven by the prod retests.
-- Prod retest of gm, volvo and mazda: ⚠ pending.
+- Dev (`parts-direct-mazda`, 2026-12-10): dev's queues have none of these rows (gm and volvo all `done`,
+  mazda's 845 old-domain rows `done` with refresh off), so the dev run proved only that the image runs.
+- Prod, gm (run `20261210024619`): four 2026 Silverado 1500 trims written (cars 49505, 49509, 49510,
+  49511), skipping 1–6 dead category links each (`electrical--fuse-relay` on all four); stopped at the
+  deadline with 0 failed. Job back to Healthy.
+- Prod, volvo (run `20261210040211`): 17 stale 2023 rows ended as `VehicleGone` ("redirected to its model
+  page `/v-2023-volvo-xc60`" etc.) without stopping the run, then 2023 C40 Recharge written (car 49512).
+- Prod, mazda (run `20261210040008`): vehicle 31946 fetched on the new host ("queued on another domain;
+  using https://www.mazdapartdirect.com/…"), ended as `VehicleGone` (redirect to `/v-mazda-mx-30-ev`), and
+  the run went on to the 2024 Mazda 3.
+
+## Follow-up: stale slugs filed as "no catalogue" (found 2026-12-10)
+
+A stale trim/engine slug doesn't always redirect: some sites serve the model's "Trims & Engines" picker
+at the vehicle's own URL, with `link[rel=canonical]` pointing at the model page (✅ Subaru
+`/v-2023-subaru-solterra--limited--battery-ev-ev-bev`, Infiniti 2022 Q50, read from webcache). That page
+has no category list, so the updater recorded it as `no_catalog`, which with refresh off is final. A
+real vehicle with nothing to sell keeps its category sidebar (accessories only) and has no canonical link
+(✅ GM 2027 Enclave Avenir). The updater now tells the three apart (`_no_categories`: trims page → gone,
+sidebar → no catalogue, neither → unrecognised page, a failure), and rows that redirect or 404 are a
+final `gone` status that discovery reopens if it lists the vehicle again. Existing misfiled rows of older
+years are left alone: discovery queued each new slug as its own row; misfiled rows in the newest two model
+years are read again by the 30-day recheck. Commits `f45654c`, `ee1d9b6` (dev branch); design §3.4, §3.6.
 
 ## Lessons
 

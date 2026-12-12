@@ -1852,7 +1852,7 @@ Expected: all unit tests PASSED, 2 integration tests SKIPPED.
 
 ```bash
 cd /home/daniel/documents/workspace/junkyard_platform
-JUNKYARD_DATABASE_URL="postgresql://scrapestack:6pf6pZ6tI_-T01PBRZHbHg@localhost:5433/junkyard_inventory" \
+JUNKYARD_DATABASE_URL="postgresql://scrapestack:<password>@localhost:5433/junkyard_inventory" \
 ADMIN_API_KEY="localadmin" \
   uvicorn admin_api.main:app --port 8101 2>&1 &
 sleep 3

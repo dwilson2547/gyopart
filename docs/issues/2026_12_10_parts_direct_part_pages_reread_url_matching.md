@@ -1,7 +1,7 @@
 # parts-direct re-read part pages it already had: known parts were matched by URL
 
-**Date:** 2026-12-10 · **Status:** fixed in gyopart `596a002` (dev image `92614e66beb4`); dev check and
-prod promotion pending
+**Date:** 2026-12-10 · **Status:** fixed in gyopart `596a002` (image `92614e66beb4`); proven in dev;
+in prod since main `16715a7` (2026-12-10), first prod run on it pending
 
 ## Symptom
 
@@ -52,8 +52,13 @@ Tests: `update-scraper/tests/test_part_matching.py`. Design: `update-scraper/doc
 
 ## Verification
 
-- Dev, the same CX-30: ⚠ pending.
-- Prod: ⚠ not promoted yet.
+- Dev, the same CX-30 (2025 CX-30 2.5 Carbon Turbo, run `20261210040008`): 2,170 parts, 1,718 already
+  stored, 452 page reads, 451 new parts (before the fix: 72 stored, 2,098 page reads). The next two
+  CX-30 trims: 2,180 parts with 42 reads and 42 new; 2,174 parts with 3 reads and 3 new. Page reads now
+  match new parts.
+- Prod on the old image, same day, for comparison: the volvo retest's 2023 C40 Recharge had 1,122 parts,
+  310 stored, 812 page reads and 43 new parts.
+- Prod on the new image: ⚠ pending (promoted at main `16715a7`; runs then in progress kept the old image).
 
 ## Lessons
 

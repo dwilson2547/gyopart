@@ -43,7 +43,7 @@ def updater(base_url, pages, categories=(), final_urls=None):
     u.fetched = []
     final_urls = final_urls or {}
 
-    def get_page(url):
+    def get_page(url, **_kw):
         u.fetched.append(url)
         u.last_final_url = final_urls.get(url, url)
         result = "part" if "/oem-parts/" in url else pages[url]
@@ -145,9 +145,9 @@ MAZDA = "https://www.mazdapartdirect.com"
 def test_old_domain_queue_row_is_fetched_on_the_config_domain():
     old = "https://www.mazdapartsdirect.com/v-2024-mazda-mx-30-ev--base--electric"
     new = MAZDA + "/v-2024-mazda-mx-30-ev--base--electric"
-    u = updater(MAZDA, {new: "vehicle"}, categories=[])
+    u = updater(MAZDA, {new: f'<div class="{scraper_v2.CATEGORY_SIDEBAR.split(".", 1)[1]}"></div>'}, categories=[])
     t = target(old)
-    with pytest.raises(scraper_v2.NoCatalog):  # no categories in this fake: enough to see the fetch
+    with pytest.raises(scraper_v2.NoCatalog):  # an empty category list: enough to see the fetch
         u.crawl(t)
     assert u.fetched == [new] and t.page_url == new
 
@@ -161,25 +161,36 @@ def test_on_site(url, expected):
     assert _on_site(url, MAZDA) == expected
 
 
-def test_failure_streak_stops_at_five():
+def test_failure_streak_reaches_its_limit_at_five():
     s = FailureStreaks()
-    stops = [s.record(RuntimeError(f"page not found {i}")) for i in range(MAX_CONSECUTIVE_FAILURES)]
-    assert stops[:-1] == [None] * (MAX_CONSECUTIVE_FAILURES - 1)
-    assert stops[-1].startswith(f"{MAX_CONSECUTIVE_FAILURES} vehicles failed in a row; last: ")
+    hits = [s.record("failed", i, f"page not found {i}") for i in range(MAX_CONSECUTIVE_FAILURES)]
+    assert hits == [False] * (MAX_CONSECUTIVE_FAILURES - 1) + [True]
+    assert s.describe("failed").startswith(f"{MAX_CONSECUTIVE_FAILURES} vehicles failed in a row; last: ")
 
 
 def test_gone_vehicles_have_their_own_longer_streak():
     s = FailureStreaks()
-    for _ in range(MAX_CONSECUTIVE_GONE - 1):
-        assert s.record(VehicleGone("redirected to its model page")) is None
-    assert s.record(RuntimeError("x")) is None  # neither streak resets the other
-    assert s.record(VehicleGone("again")).startswith(f"{MAX_CONSECUTIVE_GONE} vehicles in a row gone")
+    for i in range(MAX_CONSECUTIVE_GONE - 1):
+        assert s.record("gone", i, "redirected to its model page") is False
+    assert s.record("failed", 99, "x") is False  # neither streak resets the other
+    assert s.record("gone", 100, "again") is True
+    assert s.describe("gone").startswith(f"{MAX_CONSECUTIVE_GONE} vehicles gone from the site in a row")
 
 
-def test_a_success_resets_both_streaks():
+def test_a_vehicle_with_parts_resets_every_streak():
     s = FailureStreaks()
-    for _ in range(MAX_CONSECUTIVE_FAILURES - 1):
-        s.record(RuntimeError("x"))
-    s.record(VehicleGone("y"))
+    for i in range(MAX_CONSECUTIVE_FAILURES - 1):
+        s.record("failed", i, "x")
+    s.record("gone", 50, "y")
+    s.record("empty", 51, "z")
     s.ok()
-    assert s.failed == s.gone == 0
+    assert s.ids == {"failed": [], "gone": [], "empty": []}
+
+
+def test_a_passed_site_check_doubles_the_limit():
+    s = FailureStreaks()
+    for i in range(MAX_CONSECUTIVE_FAILURES):
+        s.record("failed", i, "x")
+    s.passed("failed")
+    assert s.ids["failed"] == []
+    assert [s.record("failed", 10 + i, "x") for i in range(2 * MAX_CONSECUTIVE_FAILURES)][-2:] == [False, True]
