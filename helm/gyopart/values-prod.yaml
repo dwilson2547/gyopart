@@ -65,21 +65,26 @@ scraping:
 
   scrapers:
     # One image for every manufacturer site, one job per site. Runs are capped at 8h (user, 2026-12-10;
-    # SCRAPE_DEADLINE lands ~10 min before). 4 at a time × 24h = 96 run-hours a day, fewer than 8h × the
-    # ~18 sites with a backlog, so the pool is OverCommitted: ~12 sites run a day and the rest go first the
-    # next day (operator catch-up). It fits again once 12 or fewer sites have work. Was 3h in a 17h window.
-    # Browser: its own browserless sidecar (headed, scraping.browserSidecar); site traffic goes through the VPN proxy.
+    # SCRAPE_DEADLINE lands ~10 min before). 5 at a time × 24h = 120 run-hours a day, fewer than 8h × the
+    # ~18 sites with a backlog, so the pool is OverCommitted: ~15 sites run a day and the rest go first the
+    # next day (operator catch-up). It fits again once 15 or fewer sites have work. Was 3h in a 17h window.
+    # Browser: its own browserless sidecar (headed, scraping.browserSidecar).
+    # VPN: since 2026-12-10 each run takes its own exit from the cluster's ProxyPool `vpn` (4 NordVPN + 1 MEGA,
+    # at most 2 runs per proxy, MEGA 1; infra/cluster-config/vpn/proxypool.yml), written into VPN_PROXY_URL.
+    # Concurrency 5 = one run per exit (user, 2026-12-10); was 4 runs sharing one Nord exit.
     parts-direct:
-      image: dwilson2547/gyopart-scraper-parts-direct@sha256:3e9ee23470fce076f3fa636b02fc8a5e8079e657b27888e839d8a04d4caf5f33
+      image: dwilson2547/gyopart-scraper-parts-direct@sha256:1880a8d8e1a56d91467a45ade294c7a4adc753b805fbac284be0d4a16818109a
       database: parts-interchange
       browserSidecar: true
       timeout: 8h
       health: {minItems: 0, maxDropPct: 100}
       policy:
-        concurrency: 4
+        concurrency: 5
         spacing: {min: 2m, jitter: 3m}
         retry: {attempts: 3, backoff: {initial: 15m, factor: 2, max: 1h}}
+      proxy: {pool: vpn, env: [VPN_PROXY_URL]}
       env:
+        # Overridden per run by the proxy pool above.
         - {name: VPN_PROXY_URL, value: "http://nordvpn-proxy-entrypoint.vpn.svc.cluster.local:8118"}
         - {name: NO_PROXY, value: ".svc.cluster.local,.cluster.local,localhost,127.0.0.1"}
         - {name: BROWSERLESS_URL, value: "ws://localhost:3000/chromium"}
@@ -159,7 +164,7 @@ scraping:
         ipullupull: {pool: junkyard-inventory}
     # Lentini, NJ. Incremental after the first crawl (new arrivals only).
     las-parts:
-      image: dwilson2547/gyopart-scraper-las-parts@sha256:c51fdbb697865601b1e7ae74066f71cc439631900d97af488932687b34818451
+      image: dwilson2547/gyopart-scraper-las-parts@sha256:985c3d5d08301991a2b1e0bca773679ebcadecc85ecd92605ee9cc1a3b6142ae
       timeout: 3h  # first prod crawl is uncached: ~650 pages at prod's request rate
       # Incremental runs report only new vehicles (often 0): no zero or drop checks.
       health: {minItems: 0, maxDropPct: 100}
@@ -185,7 +190,7 @@ scraping:
         used-auto-parts-fl: {pool: junkyard-inventory}
     # Arizona Auto Parts, Phoenix + Tucson. Incremental after the first crawl (new arrivals only).
     arizona-auto-parts:
-      image: dwilson2547/gyopart-scraper-arizona-auto-parts@sha256:102c12d35fefe95933af4dafd9d3a553364622850e043c1fcbf16eb7dde97fec
+      image: dwilson2547/gyopart-scraper-arizona-auto-parts@sha256:d2b509a270fb60f39bee2dc4e92eb45e78337ca5c2711d36416478fa2aad99a0
       timeout: 3h  # first prod crawl is uncached: ~650 pages at prod's request rate
       # Incremental runs report only new vehicles (often 0): no zero or drop checks.
       health: {minItems: 0, maxDropPct: 100}
@@ -205,13 +210,13 @@ scraping:
       jobs:
         fenix-upull: {pool: junkyard-inventory}
     speedway-ap:
-      image: dwilson2547/gyopart-scraper-speedway-ap@sha256:5dac55a81b369e06a8221e91f61cc30112aef6a635a6d3db1afc70041cde3211
+      image: dwilson2547/gyopart-scraper-speedway-ap@sha256:f09487f8e1b8f06c7016296162d801f873fd5bacc08eaf9c625e2145af3b7bbd
       timeout: 3h
       health: {minItems: 0, maxDropPct: 100}
       jobs:
         speedway-ap: {pool: junkyard-inventory}
     stricker-auto-parts:
-      image: dwilson2547/gyopart-scraper-stricker-auto-parts@sha256:e54a0cead0648f09df66523ab185e3668ac25c0f147e7d29771ec38b31549b43
+      image: dwilson2547/gyopart-scraper-stricker-auto-parts@sha256:dbdfd66d05f5dfc54cd20eb23d72457c96e8ae761221a1aacb101e37c836a4da
       timeout: 3h
       health: {minItems: 0, maxDropPct: 100}
       jobs:
