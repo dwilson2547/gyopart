@@ -118,7 +118,8 @@ class ScrapedVehicle:
     diagrams: list[dict]                       # entries like engine["diagrams"]: {"diagrams": [diag, ...]}
     part_numbers: list[str]                    # engine["parts"]
     parts: dict[str, dict]                     # part_number -> parsed part page (parts.json entry)
-    images: dict[str, dict] = field(default_factory=dict)  # name -> {"url", "alt", "saved", "uploaded", "content_hash"}
+    # name -> {"url", "alt", "saved", "uploaded", "content_hash", "keep"}; keep=False: URL only, no bucket_path
+    images: dict[str, dict] = field(default_factory=dict)
 
 
 @dataclass
@@ -210,8 +211,11 @@ def write_vehicle(conn, config_name: str, t: Target, v: ScrapedVehicle) -> Write
         if long_names:
             print(f"  {len(long_names)} image(s) with names over {IMAGE_NAME_MAX} characters not recorded: "
                   f"{long_names[0][:60]}…", flush=True)
+        # bucket_path NULL: an image we keep no copy of (a part picture's preview and thumb sizes, design-v2
+        # §3.8b). An existing row keeps its bucket_path; one without gets it when a later write keeps the image.
         rows = [
-            (name, cut(f"{config_name}/images/{name}", NAME_MAX), cut(meta.get("url"), URL_MAX),
+            (name, cut(f"{config_name}/images/{name}", NAME_MAX) if meta.get("keep", True) else None,
+             cut(meta.get("url"), URL_MAX),
              cut(meta.get("alt"), TEXT_MAX), bool(meta.get("saved", False)), bool(meta.get("uploaded", False)),
              meta.get("content_hash"), mfr)
             for name, meta in v.images.items() if len(name) <= IMAGE_NAME_MAX
@@ -223,6 +227,7 @@ def write_vehicle(conn, config_name: str, t: Target, v: ScrapedVehicle) -> Write
                 INSERT INTO image (name, bucket_path, url, alt_text, saved, uploaded, content_hash, manufacturer_id)
                 VALUES %s
                 ON CONFLICT ON CONSTRAINT uq_image_manufacturer_name DO UPDATE SET
+                  bucket_path = COALESCE(image.bucket_path, EXCLUDED.bucket_path),
                   url = COALESCE(EXCLUDED.url, image.url),
                   alt_text = COALESCE(EXCLUDED.alt_text, image.alt_text),
                   saved = image.saved OR EXCLUDED.saved,

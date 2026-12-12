@@ -201,6 +201,39 @@ class ImageQueue:
                     self.failed += 1
 
 
+def part_image_urls(data: dict) -> list[tuple[str, bool]]:
+    """(url, keep) for each size of each picture on a part page, main → preview → thumb. Only main is kept
+    (downloaded to the bucket; design-v2 §3.8b): the others are its downscales, recorded by URL because
+    gyopart-api reads a part's pictures as large → medium → small rows in id order, and the sizes' file names
+    are unrelated hashes, so they can't be derived from main's."""
+    out = []
+    for entry in data.get("images", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("main", "preview", "thumb"):
+            obj = entry.get(key)
+            if isinstance(obj, dict) and obj.get("url"):
+                out.append((obj["url"], key == "main"))
+    return out
+
+
+def record_image(images: dict, queue, url: str, name: str, alt, keep: bool) -> None:
+    """Add an image to a vehicle's rows, in first-seen order (the image ids gyopart-api groups by). A kept
+    image is queued for download; one that isn't is written by URL only, with no bucket_path. A name seen
+    both ways is kept, and downloaded once."""
+    if not name:
+        return
+    entry = images.get(name)
+    if entry is None:
+        full = url if url.startswith("https") else "https:" + url
+        images[name] = entry = {"url": full, "alt": alt, "saved": False, "keep": keep}
+        if keep:
+            queue.submit(name, full)  # downloads in the background while the crawl goes on
+    elif keep and not entry["keep"]:
+        entry["keep"] = True
+        queue.submit(name, entry["url"])
+
+
 def _path(url: str) -> str:
     return urlparse(url or "").path.rstrip("/")
 
@@ -773,11 +806,8 @@ class UpdaterV2:
     def crawl(self, t: Target) -> ScrapedVehicle:
         images: dict[str, dict] = {}
 
-        def img(url: str, name: str, alt):
-            if name and name not in images:
-                full = url if url.startswith("https") else "https:" + url
-                images[name] = {"url": full, "alt": alt, "saved": False}
-                self.images.submit(name, full)  # downloads in the background while the crawl goes on
+        def img(url: str, name: str, alt, keep: bool = True):
+            record_image(images, self.images, url, name, alt, keep)
 
         on_site = _on_site(t.page_url, self.base_url)
         if on_site != t.page_url:
@@ -854,13 +884,8 @@ class UpdaterV2:
                 continue
             data["url"] = url
             parts[pn] = data
-            for entry in data.get("images", []) or []:
-                if not isinstance(entry, dict):
-                    continue
-                for key in ("main", "preview", "thumb"):
-                    obj = entry.get(key)
-                    if isinstance(obj, dict) and obj.get("url"):
-                        img(obj["url"], obj["url"].split("/")[-1], None)
+            for image_url, keep in part_image_urls(data):
+                img(image_url, image_url.split("/")[-1], None, keep)
         return ScrapedVehicle(diagrams=diagrams, part_numbers=list(part_urls), parts=parts, images=images)
 
     def _page_age(self, t: Target):
@@ -1122,6 +1147,8 @@ class UpdaterV2:
         try:
             scraped = self.crawl(t)
             for name, meta in scraped.images.items():
+                if not meta.get("keep", True):
+                    continue  # URL only: never downloaded, so never saved
                 meta["saved"] = meta["uploaded"] = self.images.status(name)
                 meta["content_hash"] = self.images.content_hash(name)
             ws = write_vehicle(conn, self.config_name, t, scraped)

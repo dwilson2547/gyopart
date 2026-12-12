@@ -369,9 +369,18 @@ env, which the pool overrides).
 
 ### 3.8b Images
 
-- A part page lists up to 8 product images in 3 sizes (✅ a 2026 page). Downloaded inline and one at a time
+- A part page lists up to 8 product pictures, each in 3 sizes (✅ a 2026 page): `main`, the largest, and its
+  downscales `preview` and `thumb`, whose file names are unrelated hashes. Downloaded inline and one at a time
   they left the browser idle for minutes per part, so a vehicle's images are collected during the crawl
   and fetched 8 at a time after its pages.
+- Only `main` is downloaded (user, 2026-12-11; built 2026-12-11 on the dev branch, not deployed): the other two
+  cost a request each for pixels `main` already has. They are still written as image rows, by URL, with
+  `bucket_path` NULL and `saved = false`: gyopart-api reads a part's pictures as large → medium → small rows in
+  id order, and the site shows the CDN URLs (`preview` in the part page's grid, `main` in its lightbox).
+  `bucket_path` NULL means we keep no copy of that image. Rows written earlier keep their `bucket_path`, and
+  the preview and thumb objects already in the bucket stay (user, 2026-12-11).
+- When the site serves pictures from our bucket, the smaller sizes come from a self-hosted resizing proxy in
+  front of it (e.g. imgproxy) making them from `main`, not from stored copies (user, 2026-12-11; planned).
 - Image downloads take request-auth permits like page fetches, so they are paced, backed off and visible
   in its panel. The image CDNs need a larger pool than the default 1, configured in request-auth
   (✅ dev and prod, 2026-10-11): `cdn-product-images.revolutionparts.io`,
@@ -482,7 +491,10 @@ then tuned through request-auth's permit rate for that domain rather than by add
 - ~~Brand-new models start sparse and, with refresh off, won't be revisited~~ — decided 2026-12-10: the
   newest two model years' empty vehicles are rechecked (§3.3 step 3).
 - An image sweep job draining `image.saved = false` (images still in flight at a stop, CDN failures, the
-  2024 backlog) — agreed for later (user, 2026-10-11).
+  2024 backlog) — agreed for later (user, 2026-10-11). It skips rows with no `bucket_path` (URL-only sizes,
+  §3.8b). Rows from before 2026-12-11, the 2024 bulk load included, have a `bucket_path` whatever their size;
+  their previews and thumbs can be told from `main` only by position (each part's rows in threes, as
+  gyopart-api reads them).
 - First-run discovery on the big sites (GM, Ford) may need more than one 3h run; it resumes, but
   measure.
 - Whether `CachedParser` changes need to be shared with the single-threaded scraper (currently the
