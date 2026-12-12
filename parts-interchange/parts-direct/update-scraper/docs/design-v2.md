@@ -375,7 +375,7 @@ env, which the pool overrides).
   and fetched 8 at a time after its pages.
 - Only `main` is downloaded (user, 2026-12-11; ✅ dev 2026-12-11, image `1880a8d8e1a5`: a VW run's first vehicle
   wrote 34 stored rows and 52 URL-only ones, its 16 new parts' pictures served as large/medium/small sets by
-  gyopart-api; not in prod): the other two
+  gyopart-api; prod since 2026-12-12, main `80fefd0`, first prod run on it not yet checked): the other two
   cost a request each for pixels `main` already has. They are still written as image rows, by URL, with
   `bucket_path` NULL and `saved = false`: gyopart-api reads a part's pictures as large → medium → small rows in
   id order, and the site shows the CDN URLs (`preview` in the part page's grid, `main` in its lightbox).
