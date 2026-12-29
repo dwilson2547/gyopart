@@ -284,8 +284,9 @@ class RunStopped(Exception):
 @dataclass
 class SiteRequests:
     """A session's requests to its site while they are watched (UpdaterV2._site_requests): those with no
-    answer yet, and when the last one was asked or answered."""
-    unanswered: set = field(default_factory=set)
+    answer yet, each with the tab that was open when it was asked, and when the last one was asked or
+    answered."""
+    unanswered: dict = field(default_factory=dict)
     last: float = field(default_factory=lambda: time.monotonic())
 
 
@@ -389,6 +390,12 @@ class FailureStreaks:
         again; failed ones would sit out their backoff, and the next run, finding nothing due, would
         report a success it never earned (Mercedes, 2026-12-28: "recovered" a day after "site changed")."""
         return self.ids["failed"] + self.ids["gone"] + self.ids["empty"]
+
+    def final_rows(self) -> list[int]:
+        """The rows of rows() that are never claimed again as recorded, gone and empty: put back when the
+        deadline cuts a site check short, so that nothing it could not confirm stays final and the next
+        run has a reason to meet the site. Failed rows keep their backoff: they come back by themselves."""
+        return self.ids["gone"] + self.ids["empty"]
 
 
 class NoCatalog(Exception):
@@ -573,18 +580,13 @@ class UpdaterV2:
 
         def asked(request):
             if urlparse(request.url).netloc == site:
-                seen.unanswered.add(request)
+                seen.unanswered[request] = self._page
                 seen.last = time.monotonic()
 
         def answered(request):
-            if request in seen.unanswered:
-                seen.unanswered.discard(request)
+            if seen.unanswered.pop(request, None) is not None:
                 seen.last = time.monotonic()
-
-        def tab_replaced(_page):  # a crashed tab's requests are never answered
-            seen.unanswered.clear()
-        events = (("request", asked), ("requestfinished", answered), ("requestfailed", answered),
-                  ("page", tab_replaced))
+        events = (("request", asked), ("requestfinished", answered), ("requestfailed", answered))
         for event, handler in events:
             self._context.on(event, handler)
         try:
@@ -598,17 +600,21 @@ class UpdaterV2:
         session cookie is the one the session keeps (SESSION_SETTLE_QUIET_S: why)."""
         from playwright.sync_api import Error as PlaywrightError
         started = time.monotonic()
-        while seen.unanswered or time.monotonic() - seen.last < SESSION_SETTLE_QUIET_S:
-            if time.monotonic() - started >= SESSION_SETTLE_MAX_S:
-                print(f"  the session's first page was still making requests after {SESSION_SETTLE_MAX_S}s "
-                      f"({len(seen.unanswered)} unanswered); going on", flush=True)
-                return
-            try:
-                self._page.wait_for_timeout(250)  # Playwright delivers the request events meanwhile
+        while True:
+            try:  # first, always: Playwright delivers the request events only while one of its calls waits
+                self._page.wait_for_timeout(250)
             except PlaywrightError as ex:
                 if "crashed" in str(ex).lower():
                     raise PageCrashed(str(ex).splitlines()[0]) from ex
                 raise
+            # A tab replaced after a crash (_navigate_in_tab) left its requests behind: never answered.
+            unanswered = sum(tab is self._page for tab in seen.unanswered.values())
+            if not unanswered and time.monotonic() - seen.last >= SESSION_SETTLE_QUIET_S:
+                return
+            if time.monotonic() - started >= SESSION_SETTLE_MAX_S:
+                print(f"  the session's first page was still making requests after {SESSION_SETTLE_MAX_S}s "
+                      f"({unanswered} unanswered); going on", flush=True)
+                return
 
     def _new_page(self) -> None:
         """Replace the tab, keeping the context (and its cookies). Closing a crashed tab may fail."""
@@ -1459,9 +1465,7 @@ class UpdaterV2:
             try:
                 stop = self._site_check(conn, mfr_id, t.id, None if kind == "empty" else 65)
             except DeadlineReached:
-                # A streak this long that nothing confirmed is not left as recorded: gone and empty rows
-                # are never claimed again.
-                self._reopen(conn, streaks.rows())
+                self._reopen(conn, streaks.final_rows())
                 self.stats.stop_reason = "deadline"
                 print("  deadline reached during the site check", flush=True)
                 return "deadline"
@@ -1507,7 +1511,8 @@ class UpdaterV2:
         if kinds and not self._deadline_near() and self._site_checks < MAX_SITE_CHECKS:
             try:
                 stop = self._site_check(conn, mfr_id, 0, None)  # a new site with nothing to compare: the rule below
-            except DeadlineReached:  # as at a deadline: no time to ask, and the queue is met again next run
+            except DeadlineReached:  # nothing learned, and with the queue run out the next run meets nothing
+                self._reopen(conn, streaks.final_rows())
                 stop = None
             if stop is not None:
                 self._reopen(conn, streaks.rows())

@@ -217,6 +217,8 @@ written to webcache, and a webcache hit that fails validation is deleted (alread
 | streaks since the last vehicle written with parts: 5 failed, 25 gone, 10 empty (`no_catalog` or written without parts) | site check: reads normally → continue, that streak's limit doubles; it doesn't → stop | 65 (75 if the site is unavailable) |
 | the run ends (queue empty or vehicle limit) with such a streak still open, however short (since 2026-12-28). Not at the deadline: no time is left for requests, and the Job is killed soon after | site check: reads normally → exit 0; it doesn't → stop | 65 (75 if the site is unavailable) |
 | the run ends, however it ends, with 3 or more vehicles failed for the first time and none written with parts (since 2026-12-29). A `failed` row failing again doesn't count | stop; the rows stay `failed` (first backoff 6 h) | 65 |
+| the deadline is reached during a site check (since 2026-12-29) | nothing was learned: the vehicle that caused the check is handed back, the gone and empty rows it was checking go back to `pending` (failed rows keep their backoff), and the run ends on its deadline | 0 |
+| a selection the site refuses (401, 403, 419) twice, and again in a new session (since 2026-12-29) | target `failed` (the picker is not asked: a refusal says nothing about the vehicle) | — |
 | `SCRAPE_DEADLINE` reached / queue empty | normal stop | 0 |
 
 This is the rule the 2024 scrape lacked: an outage page cost seconds and a real vehicle hours, so the
@@ -313,7 +315,8 @@ has selected, or of every trim and engine of the model when it has selected none
   token gets the same 403 (✅ GM).
 - **A session is used only once its first page has been answered.** `_open_session` waits until none of
   the first page's requests to the site is unanswered and none was asked or answered for
-  `SESSION_SETTLE_QUIET_S`, so the cookie is the one the session keeps before a token is asked for (✅ 2026-12-29, 35 fresh sessions over all 23 sites:
+  `SESSION_SETTLE_QUIET_S` (requests of a tab replaced after a crash don't count), so the cookie is the
+  one the session keeps before a token is asked for (✅ 2026-12-29, 35 fresh sessions over all 23 sites:
   29 were set two or three session cookies during the first page, none changed after the wait, and every
   selection went through at the first try; the first page was already answered in 34, and took 3 s more
   once, on Mercedes).

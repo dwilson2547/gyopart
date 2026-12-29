@@ -18,8 +18,9 @@ from fake_site import SHOWN, fake_site, parts_page  # noqa: E402
 from fake_site import target as vehicle  # noqa: E402
 from scraper_v2 import (  # noqa: E402
     MAX_CONSECUTIVE_EMPTY, MAX_CONSECUTIVE_FAILURES, MAX_CONSECUTIVE_GONE, MAX_SITE_CHECKS,
-    MIN_UNREAD_RUN_FAILURES, REFERENCE_VEHICLES, DeadlineReached, FailureStreaks, NoCatalog, PageFetchError, RedirectedAway, RunStats, RunStopped,
-    SelectionFailed, SiteMoved, UnrecognisedPage, UpdaterV2, VehicleGone, WrongVehicle, _no_categories,
+    MIN_UNREAD_RUN_FAILURES, REFERENCE_VEHICLES, DeadlineReached, FailureStreaks, NoCatalog, PageFetchError,
+    RedirectedAway, RunStats, RunStopped, SelectionFailed, SiteMoved, UnrecognisedPage, UpdaterV2, VehicleGone,
+    WrongVehicle, _no_categories,
 )
 from utils.CachedParser import CachedParser  # noqa: E402
 from utils.Constants import PageType  # noqa: E402
@@ -549,13 +550,28 @@ def test_deadline_during_the_site_check_for_a_streak_puts_the_streak_back(monkey
     assert s.limit["gone"] == MAX_CONSECUTIVE_GONE and u.stats.stop_reason == "deadline"  # not passed
 
 
-def test_deadline_during_the_end_check_ends_the_run_like_any_deadline(monkeypatch, queue):
+def test_deadline_during_the_site_check_for_a_failed_streak_leaves_the_rows_failed(monkeypatch, queue):
+    # Failed rows come back by themselves when their backoff lapses; nothing says the fault is the site's.
+    u = worker(monkeypatch, raising(SelectionFailed("the select request answered HTTP 403: ''")))
+    s = FailureStreaks()
+    for tid in range(MAX_CONSECUTIVE_FAILURES - 1):
+        assert u._work_one(Conn(), 1, target(tid=tid), s) == "next"
+    u._site_check = out_of_time
+    assert u._work_one(Conn(), 1, target(tid=MAX_CONSECUTIVE_FAILURES - 1), s) == "deadline"
+    assert queue == [("mark_failed", tid) for tid in range(MAX_CONSECUTIVE_FAILURES)]
+
+
+def test_deadline_during_the_end_check_puts_back_what_would_stay_final(monkeypatch, queue):
+    # The queue ran out, so the next run would find nothing due: two gone rows on a changed site
+    # (Volvo, 2026-12-28) must not stay gone because the check ran out of time.
     u = ending(monkeypatch)
     u._site_check = out_of_time
     s = FailureStreaks()
     s.record("failed", 41, "UnrecognisedPage: the vehicle's parts page has no category list")
+    s.record("gone", 42, "the site's vehicle picker no longer lists this trim and engine")
+    s.record("empty", 43, "vehicle 43: no catalogue")
     u._check_before_reporting(Conn(), 1, s)
-    assert queue == []
+    assert queue == [("reopen", [42, 43])]
 
 
 # ── the site check itself ──────────────────────────────────────────────────────────────────

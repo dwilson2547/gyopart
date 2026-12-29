@@ -348,22 +348,26 @@ def test_a_new_session_waits_until_the_site_has_answered_its_first_pages_request
     with u._site_requests() as seen:
         for request in (cart, beacon):  # asked during the navigation; another host's never counts
             u._context.emit("request", request)
-        assert seen.unanswered == {cart}
+        assert set(seen.unanswered) == {cart}
         u._settle(seen)
-        assert seen.unanswered == set()
+        assert not seen.unanswered
     assert u._page.waited_ms == 4 * 250 + QUIET_MS  # until the last answer, then the quiet period
     assert not any(u._context.handlers.values())  # nothing left listening
 
 
-def test_a_first_page_answered_long_ago_is_not_waited_for(monkeypatch):
-    u = session(monkeypatch)
-    with u._site_requests() as seen:
-        cart = Request(GM + "/ajax/cart")
-        u._context.emit("request", cart)
-        u._context.emit("requestfinished", cart)
-        u._page.clock[0] += 1.5  # the navigation's own wait after the page's load
-        u._settle(seen)
-    assert u._page.waited_ms == 0
+def test_a_first_page_answered_long_ago_gets_one_look_for_events_not_yet_delivered(monkeypatch):
+    # Playwright hands over request events only while one of its calls waits: deciding before any wait
+    # would decide on what was known when the navigation returned.
+    late = Request(GM + "/ajax/consent/buyer-region")
+    for script, waits in (([], 1), ([[("request", late)], [("requestfinished", late)]], 2 + QUIET_MS / 250)):
+        u = session(monkeypatch, script)
+        with u._site_requests() as seen:
+            cart = Request(GM + "/ajax/cart")
+            u._context.emit("request", cart)
+            u._context.emit("requestfinished", cart)
+            u._page.clock[0] += 1.5  # the navigation's own wait after the page's load
+            u._settle(seen)
+        assert u._page.waited_ms == waits * 250
 
 
 def test_a_request_asked_and_answered_between_two_looks_still_restarts_the_quiet_period(monkeypatch):
@@ -384,11 +388,14 @@ def test_a_first_page_that_never_goes_quiet_does_not_hold_the_session_for_ever(m
 
 
 def test_a_replaced_tab_takes_its_unanswered_requests_with_it(monkeypatch):
-    u = session(monkeypatch, [[("page", object())]])
+    u = session(monkeypatch)
     with u._site_requests() as seen:
         u._context.emit("request", Request(GM + "/ajax/cart"))  # the crashed tab's: never answered
+        u._page = Tab(u._context, u._page.clock, [])  # _navigate_in_tab replaced it
+        u._context.emit("request", popup := Request(GM + "/ajax/chat"))  # any other tab's still counts
+        u._context.emit("requestfinished", popup)
         u._settle(seen)
-    assert u._page.waited_ms == QUIET_MS  # the quiet period since that request, and no longer
+    assert u._page.waited_ms == QUIET_MS  # the quiet period since the last request, and no longer
 
 
 def test_a_tab_that_crashes_while_the_first_page_is_awaited_is_a_crashed_tab(monkeypatch):
