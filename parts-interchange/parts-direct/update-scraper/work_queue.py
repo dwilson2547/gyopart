@@ -12,7 +12,8 @@ Claim order for one manufacturer:
 `gone` rows (the site's picker no longer lists the vehicle) are never claimed; discovery listing the
 same vehicle again puts it back to pending (upsert_discovered).
 A vehicle is addressed by its year, make, model, trim and engine (storefront.py); page_url is its model
-year's page on the site, kept for the car row and for reading the queue, not for scraping.
+year's page on the site, kept for the car row and for reading the queue, not for scraping. A row without a
+trim or engine can't be selected on the site and is never claimed (none in prod or dev, 2026-12-29).
 A claim leases the row (next_attempt_at = now + LEASE) under FOR UPDATE SKIP LOCKED, so concurrent runs
 for the same manufacturer never take the same vehicle, and no transaction stays open during a crawl.
 """
@@ -43,7 +44,8 @@ _RECHECK = f"""(%(recheck)s
 
 # Claimable now: not leased by another run, and pending, failed past its backoff, due a recheck, or (refresh
 # on) stale. claim_next and queue_counts share it, so "anything due?" and "what's next?" never disagree.
-_DUE = f"""(st.next_attempt_at IS NULL OR st.next_attempt_at <= now() AT TIME ZONE 'utc')
+_DUE = f"""st.trim <> '' AND st.engine <> ''
+    AND (st.next_attempt_at IS NULL OR st.next_attempt_at <= now() AT TIME ZONE 'utc')
     AND (st.status IN ('pending', 'failed')
          OR {_RECHECK}
          OR (%(refresh)s AND st.status IN ('done', 'no_catalog')
@@ -83,7 +85,7 @@ def claim_next(cur, mfr_id: int, refresh_after_days: Optional[int], lease: timed
             LIMIT 1
             FOR UPDATE SKIP LOCKED
         )
-        RETURNING id, manufacturer_id, year, make, model, trim, engine, page_url
+        RETURNING id, manufacturer_id, year, make, model, trim, engine, page_url, status
         """,
         {**_params(mfr_id, refresh_after_days, recheck_days, recheck_years), "lease": lease},
     )
@@ -159,6 +161,7 @@ def reference_vehicles(cur, mfr_id: int, exclude_id: int, limit: int = 3) -> lis
             SELECT DISTINCT ON (st.model) st.*
             FROM scrape_target st
             WHERE st.manufacturer_id = %s AND st.status = 'done' AND st.id <> %s
+              AND st.trim <> '' AND st.engine <> ''
               AND st.car_id IS NOT NULL AND EXISTS (SELECT 1 FROM car_parts cp WHERE cp.car_id = st.car_id)
             ORDER BY st.model, st.last_scraped_at DESC NULLS LAST, st.id DESC
         ) latest_per_model

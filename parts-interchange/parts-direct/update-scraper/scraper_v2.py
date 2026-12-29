@@ -63,6 +63,10 @@ MAX_CONSECUTIVE_GONE = 25
 # silently now that nothing is refreshed.
 MAX_CONSECUTIVE_EMPTY = 10
 MAX_SITE_CHECKS = 10  # per run; past that the run stops as transient (75) instead of checking again
+# A run that read no vehicle is not a success once this many failed for the first time. Lower than the
+# streak that checks the site, because a fault deep in a vehicle's pages takes most of a vehicle's time to
+# show, and a two-hour run fits few of those (prod read a vehicle in 11 to 30 minutes, 2026-12-18/19).
+MIN_UNREAD_RUN_FAILURES = 3
 REFERENCE_VEHICLES = 3  # a site check passes if any of these (different models) still reads normally
 # A vehicle survives a few dead category links (MAX_DEAD_CATEGORY_SHARE of its categories); more than
 # that and the crawl would store a car with a hole in it, so the vehicle fails instead.
@@ -322,19 +326,20 @@ class FailureStreaks:
         self.ids: dict[str, list[int]] = {k: [] for k in self.LIMITS}
         self.last: dict[str, str] = {}
         self.read = 0  # vehicles written with parts this run
-        self.failed: list[int] = []  # every row that failed this run, site checks passed or not
+        self.new_failures: list[int] = []  # rows that failed this run and had not failed before it
 
     def ok(self) -> None:
         self.read += 1
         for ids in self.ids.values():
             ids.clear()
 
-    def record(self, kind: str, target_id: int, what: str) -> bool:
-        """Count one vehicle; True when its streak has reached the limit."""
+    def record(self, kind: str, target_id: int, what: str, retry: bool = False) -> bool:
+        """Count one vehicle; True when its streak has reached the limit. retry: the row was already
+        failed when the run claimed it, so its failing again is no news about the scraper."""
         self.ids[kind].append(target_id)
         self.last[kind] = what
-        if kind == "failed":
-            self.failed.append(target_id)
+        if kind == "failed" and not retry:
+            self.new_failures.append(target_id)
         return len(self.ids[kind]) >= self.limit[kind]
 
     def passed(self, kind: str) -> None:
@@ -714,7 +719,8 @@ class UpdaterV2:
 
         Raises VehicleGone when the site's picker no longer offers the trim and engine, SelectionFailed
         when it does but the site would not select them, SiteUnavailableError when the answer is a
-        challenge or maintenance page that doesn't clear: the site's trouble, as on one of its pages."""
+        challenge or maintenance page, a server error or no answer at all, and doesn't clear: the site's
+        trouble, as on one of its pages."""
         if not (t.trim and t.engine):  # nothing to select with, and no reason to call the vehicle gone
             raise SelectionFailed("the queue row has no trim or engine")
         site = urlparse(self.base_url).netloc
@@ -741,8 +747,8 @@ class UpdaterV2:
                 continue
             # Cloudflare challenges this request now and then ("Just a moment...", 403: dev mazda run,
             # 2026-12-29, the next vehicle's selection went through); a block raises from the check.
-            unavailable = status != 200 and self._unavailable(body)
-            if (status == 0 or status >= 500 or unavailable) and waits:  # a flaky request, like a flaky page
+            unavailable = status == 0 or status >= 500 or (status != 200 and self._unavailable(body))
+            if unavailable and waits:  # a flaky request, like a flaky page
                 wait = waits.pop(0)
                 print(f"  vehicle selection answered {status}; retrying in {wait}s", flush=True)
                 time.sleep(wait)
@@ -761,11 +767,15 @@ class UpdaterV2:
         raise SelectionFailed(f"the picker lists the vehicle but selecting it answered {said!r}")
 
     def _unavailable(self, body: str) -> bool:
-        """Is this answer the site's challenge or maintenance page, as check_page reads one?"""
+        """Is this answer the site's challenge or maintenance page, as check_page reads one? Any other
+        refusal page (a plain "403 Forbidden") is not: Cloudflare's block is caught by is_hard_block, and
+        the rest fail the one vehicle, so a streak of them costs one site check, not one each."""
         try:
             self.parser.check_page(body)
         except SiteUnavailableError:
             return True
+        except (Browser403Error, Browser429Error, InternetDownError):
+            return False
         return False
 
     def _listed(self, t: Target, token: str) -> bool:
@@ -790,29 +800,37 @@ class UpdaterV2:
 
         Raises PageNotFound for a category link that leads elsewhere, RedirectedAway for the parts page
         doing so, NoCatalog when it leads to the model's aftermarket categories (the site has no OEM parts
-        for the vehicle), WrongVehicle if the tile is still wrong after selecting again."""
+        for the vehicle), WrongVehicle if the page is where it should be and its tile is still wrong after
+        selecting again."""
         wanted = _path(url)
 
-        def problem(content: str, final: str) -> Optional[Exception]:
-            got = storefront.shown_vehicle(content)
-            named = storefront.same_vehicle(got, shown)
-            if got and not named:  # another vehicle's page, or the model's: the session lost its selection
-                return WrongVehicle(f"page shows {got!r}, not {shown!r}: {url}")
-            if _path(final) != wanted:
+        def check(reselected: bool):
+            def problem(content: str, final: str) -> Optional[Exception]:
+                got = storefront.shown_vehicle(content)
+                named = storefront.same_vehicle(got, shown)
+                wrong = WrongVehicle(f"page shows {repr(got) if got else 'no vehicle'}, not {shown!r}: {url}")
+                if not named and not reselected:
+                    # Another vehicle's page, the model's, or one with no tile. The session may have lost
+                    # its selection, so where the page led says nothing yet: select again first.
+                    return wrong
+                if _path(final) == wanted:
+                    return None if named else wrong
+                # The vehicle is selected (just now, if the tile disagreed), and the link leads elsewhere.
                 if not parts_page:
+                    # Whatever the tile there says: the edge serves that page from any session's copy.
                     return PageNotFound(f"category link leads to {final}")
+                if got and not named:
+                    return wrong  # another vehicle's answer is never taken as this one's
                 if "brandtype=aftermarket" in urlparse(final).query.lower():
-                    return NoCatalog()
+                    return NoCatalog()  # GM's names the vehicle; one with no tile is believed only here
                 return RedirectedAway(f"the vehicle's parts page led to {final}")
-            if not named:
-                return WrongVehicle(f"page shows no vehicle, not {shown!r}: {url}")
-            return None
+            return problem
 
         key = storefront.page_key(url, t.trim, t.engine)
         for again in (False, True):
             try:
                 return self.get_page(storefront.uncached(url), max_age=max_age, live=live or again, key=key,
-                                     accept=problem)
+                                     accept=check(reselected=again))
             except WrongVehicle as ex:
                 if again:
                     raise
@@ -1082,16 +1100,20 @@ class UpdaterV2:
             return f"a vehicle known to have parts shows no part categories: {name}"
         except (SelectionFailed, WrongVehicle, RedirectedAway, UnrecognisedPage, PageRetrievalError) as ex:
             return f"a vehicle known to have parts can't be read ({name}): {type(ex).__name__}: {ex}"
+        unread = []
         for cat in categories[:3]:
             try:
                 src = self._vehicle_page(t, shown, cat["url"], live=True)
-            except (PageRetrievalError, WrongVehicle, SelectionFailed, VehicleGone, UnrecognisedPage):
-                continue  # that page, or selecting the vehicle again for it: the next reference decides
+            except (PageRetrievalError, WrongVehicle, SelectionFailed, VehicleGone, UnrecognisedPage) as ex:
+                unread.append(f"{type(ex).__name__}: {ex}")  # the next page, then the next reference
+                continue
             _diag, plist = self.parser.parse_cached_page(src, PageType.DIAGRAMS, {
                 "base_car_url": storefront.model_url(self.base_url, t.year, t.make, t.model),
                 "category_page_url": cat["url"]})
             if plist:
                 return None
+        if len(unread) == len(categories[:3]):  # none was read: that is not a page without parts
+            return f"a vehicle known to have parts can't be read ({name}): {unread[-1]}"
         return f"no parts on the first category pages of a vehicle known to have parts (markup changed?): {name}"
 
     # ── the run ────────────────────────────────────────────────────────────────────────────────
@@ -1147,12 +1169,15 @@ class UpdaterV2:
         if self.max_vehicles is not None and done >= self.max_vehicles:
             self.stats.stop_reason = "max_vehicles"
             return False
-        if not self.deadline:
-            return True
-        if datetime.now(timezone.utc).replace(tzinfo=None) + _seconds(MIN_START_S) > self.deadline:
+        if self._deadline_near():
             self.stats.stop_reason = "deadline"
             return False
         return True
+
+    def _deadline_near(self) -> bool:
+        """Too close to the deadline to start a vehicle, or a site check."""
+        return bool(self.deadline) and \
+            datetime.now(timezone.utc).replace(tzinfo=None) + _seconds(MIN_START_S) > self.deadline
 
     def _start_session(self) -> None:
         """Open the session on the homepage and check it (challenge/block/maintenance?), retrying a
@@ -1237,7 +1262,7 @@ class UpdaterV2:
                     continue
                 pause = random.uniform(*self.spacing_s)
                 time.sleep(pause)
-            self._check_before_reporting(conn, mfr_id, streaks)  # at a deadline too: the Job's margin covers it
+            self._check_before_reporting(conn, mfr_id, streaks)
             # Let queued images finish (within the deadline) and record them.
             print(f"draining {self.images.pending()} queued images", flush=True)
             self.images.drain(conn, mfr_id, self.deadline)
@@ -1337,7 +1362,7 @@ class UpdaterV2:
                 self._reconnect()
                 return "again"
             kind, what = "failed", self._fail(conn, t, ex)
-        if kind and streaks.record(kind, t.id, what):
+        if kind and streaks.record(kind, t.id, what, retry=t.status == "failed"):
             # Without a vehicle to compare with: failed and gone streaks stop as they always did; a new
             # site's newest years can all be empty, so that streak carries on once the homepage reads.
             stop = self._site_check(conn, mfr_id, t.id, None if kind == "empty" else 65)
@@ -1359,26 +1384,29 @@ class UpdaterV2:
     def _check_before_reporting(self, conn, mfr_id: int, streaks: FailureStreaks) -> None:
         """A run about to report success must have earned it. Two ways it has not:
 
-        It ends with vehicles failed, gone or empty since the last one written with parts, too few to
-        have triggered a site check, so nothing in it shows that the site still reads: check now. Volvo's
-        run of 2026-12-28 ended "Succeeded, 0 items" with both of its vehicles failing on a changed site.
+        The queue ran out (or the vehicle limit was reached) with vehicles failed, gone or empty since
+        the last one written with parts, too few to have triggered a site check, so nothing in the run
+        shows that the site still reads: check now. Volvo's run of 2026-12-28 ended "Succeeded, 0 items"
+        with both of its vehicles failing on a changed site. Not at a deadline: the check makes requests,
+        there is no time left for them, and a run the deadline ended still has a queue to meet next time.
 
-        The site check passes, yet MAX_CONSECUTIVE_FAILURES or more vehicles failed and not one was read.
-        The check reads a reference vehicle only as far as its first category pages, so it cannot see a
-        fault further in: the dev Mazda run of 2026-12-29 failed every vehicle on one stale category page
-        in ~340 while the check passed. That is a broken scraper, not bad rows: stop as one, and give the
-        rows back so the next run meets the fault again instead of finding nothing due."""
+        MIN_UNREAD_RUN_FAILURES or more vehicles failed for the first time and not one was read, whatever
+        a site check said. The check reads a reference vehicle only as far as its first category pages, so
+        it cannot see a fault further in: the dev Mazda run of 2026-12-29 failed every vehicle on one
+        stale category page in ~340 while the check passed. Stop as a broken scraper. The rows stay
+        failed, since nothing shows the fault isn't theirs: they come back when their backoff lapses, and
+        failing again then is no news and doesn't count, or a caught-up site with a few unreadable
+        vehicles and nothing else due would stop like this every week. So a site with fewer new vehicles
+        than the limit can still fail them all and report success."""
         kinds = streaks.open_kinds()
-        if kinds and self._site_checks < MAX_SITE_CHECKS:
-            # With no vehicle to compare against, failed or gone rows stop the run as they do mid-run.
-            stop = self._site_check(conn, mfr_id, 0, 65 if {"failed", "gone"} & set(kinds) else None)
+        if kinds and not self._deadline_near() and self._site_checks < MAX_SITE_CHECKS:
+            stop = self._site_check(conn, mfr_id, 0, None)  # a new site with nothing to compare: the rule below
             if stop is not None:
                 self._reopen(conn, streaks.rows())
                 raise RunStopped(stop.exit_code, f"{'; '.join(streaks.describe(k) for k in kinds)}; {stop.reason}")
-        if not streaks.read and len(streaks.failed) >= MAX_CONSECUTIVE_FAILURES:
-            self._reopen(conn, streaks.failed)
-            raise RunStopped(65, f"{len(streaks.failed)} vehicles failed and none was read this run, which the "
-                                 f"site check does not explain; last: {streaks.last.get('failed')}")
+        if not streaks.read and len(streaks.new_failures) >= MIN_UNREAD_RUN_FAILURES:
+            raise RunStopped(65, f"{len(streaks.new_failures)} vehicles failed for the first time and none was "
+                                 f"read this run; last: {streaks.last.get('failed')}")
 
     def _hand_back(self, conn, t: Target) -> None:
         conn.rollback()

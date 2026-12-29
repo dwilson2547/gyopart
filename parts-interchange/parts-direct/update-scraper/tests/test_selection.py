@@ -242,10 +242,22 @@ def test_a_challenge_that_does_not_clear_is_the_sites_trouble_not_the_vehicles(m
     assert u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S) and u.picker_asked == []
 
 
-def test_a_select_request_that_keeps_failing_fails_the_vehicle(monkeypatch):
-    u = selector(monkeypatch, [answer(502)] * 3)
-    with pytest.raises(SelectionFailed, match="HTTP 502"):
+def test_a_select_request_that_keeps_failing_is_the_sites_trouble_not_the_vehicles(monkeypatch):
+    for status in (502, 0):  # a server error, or no answer at all
+        u = selector(monkeypatch, [answer(status)] * 3)
+        with pytest.raises(SiteUnavailableError, match=f"HTTP {status}"):
+            u._select(SLE)
+        assert u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S)
+
+
+def test_a_plain_refusal_page_fails_the_vehicle_and_is_not_raised_as_a_block(monkeypatch):
+    # check_page reads "403 Forbidden" in a title as a block and raises: that would cost a site check a
+    # vehicle. Cloudflare's own block page is caught before it (the next test).
+    forbidden = answer(403, "<html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1></body></html>")
+    u = selector(monkeypatch, [forbidden, forbidden])
+    with pytest.raises(SelectionFailed, match="HTTP 403"):
         u._select(SLE)
+    assert u.slept == []
 
 
 def test_a_block_or_a_429_on_the_select_request_is_the_runs_not_the_vehicles(monkeypatch):

@@ -110,6 +110,7 @@ class Target:
     trim: Optional[str]
     engine: Optional[str]
     page_url: Optional[str]  # the model year's page on the site; the crawl sets it, for the car row
+    status: Optional[str] = None  # its queue status when the run claimed it
 
 
 @dataclass

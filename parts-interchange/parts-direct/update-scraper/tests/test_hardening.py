@@ -5,6 +5,7 @@ to sell; both saved 2026-12-28)."""
 import contextlib
 import os
 import sys
+from datetime import datetime, timezone
 
 import pytest
 from playwright.sync_api import Error as PlaywrightError
@@ -16,8 +17,8 @@ import work_queue  # noqa: E402
 from fake_site import SHOWN, fake_site, parts_page  # noqa: E402
 from fake_site import target as vehicle  # noqa: E402
 from scraper_v2 import (  # noqa: E402
-    MAX_CONSECUTIVE_EMPTY, MAX_CONSECUTIVE_FAILURES, MAX_CONSECUTIVE_GONE, MAX_SITE_CHECKS, DeadlineReached,
-    REFERENCE_VEHICLES, FailureStreaks, NoCatalog, PageFetchError, RedirectedAway, RunStats, RunStopped,
+    MAX_CONSECUTIVE_EMPTY, MAX_CONSECUTIVE_FAILURES, MAX_CONSECUTIVE_GONE, MAX_SITE_CHECKS,
+    MIN_UNREAD_RUN_FAILURES, REFERENCE_VEHICLES, DeadlineReached, FailureStreaks, NoCatalog, PageFetchError, RedirectedAway, RunStats, RunStopped,
     SelectionFailed, SiteMoved, UnrecognisedPage, UpdaterV2, VehicleGone, WrongVehicle, _no_categories,
 )
 from utils.CachedParser import CachedParser  # noqa: E402
@@ -75,14 +76,16 @@ def test_crawl_records_a_real_empty_vehicle_as_no_catalogue():
         u.crawl(target(year="2027", trim="at4", engine="3-0l-l6-diesel"))
 
 
-def test_the_aftermarket_redirect_alone_says_no_catalogue():
+def test_an_aftermarket_page_naming_no_vehicle_is_believed_once_the_vehicle_is_selected_again():
     # Only GM's aftermarket page has been seen (2026-12-28): another store's may carry no tile or sidebar.
+    # A session that lost its selection is sent there too, so the vehicle is selected again first: a
+    # vehicle written off as having no catalogue is not read again once it is older than the newest years.
     parts_2027 = parts_page(GM, target(year="2027"))
     u = crawler({parts_2027: "<html>aftermarket</html>"}, shown=AT4, final_urls={parts_2027: AFTERMARKET},
                 shows={parts_2027: ""})
     with pytest.raises(NoCatalog):
         u.crawl(target(year="2027", trim="at4", engine="3-0l-l6-diesel"))
-    assert u.selected == [1]
+    assert u.selected == [1, 1]
 
 
 def test_an_aftermarket_page_naming_another_vehicle_is_not_this_ones_answer():
@@ -141,6 +144,16 @@ def test_a_redirected_category_page_naming_no_trim_is_not_yet_a_dead_link():
     # The session lost its selection: select again first, and only then believe where the link leads.
     cat = f"{SIERRA}/c0"
     u = crawler({cat: "x"}, final_urls={cat: SIERRA}, shows={cat: ["2026 GMC Sierra 1500", SLE]})
+    with pytest.raises(PageRetrievalError, match="category link leads to"):
+        u._vehicle_page(target(), SLE, cat)
+    assert u.selected == [1] and len(u.calls) == 2
+
+
+def test_a_dead_category_link_is_one_whatever_vehicle_the_page_it_leads_to_names():
+    # It leads to the vehicle's parts page, which the edge serves from another session's copy: selecting
+    # again changes nothing there, and the link is skipped like any dead one instead of failing the vehicle.
+    cat = f"{SIERRA}/c0"
+    u = crawler({cat: "x"}, final_urls={cat: PARTS}, shows={cat: "2026 GMC Sierra 1500 Denali 6.2L V8 - Gas"})
     with pytest.raises(PageRetrievalError, match="category link leads to"):
         u._vehicle_page(target(), SLE, cat)
     assert u.selected == [1] and len(u.calls) == 2
@@ -312,6 +325,7 @@ def worker(monkeypatch, crawl, site_check=None, car_parts=10):
     u.stats = RunStats()
     u.images = Images()
     u.crawl = crawl
+    u.deadline = None
     u.checks, u.unchecked = [], []
     u._site_check = lambda conn, mfr, tid, unchecked: u.checks.append(tid) or u.unchecked.append(unchecked) or site_check
     u._browser = type("B", (), {"is_connected": lambda self: True})()
@@ -570,9 +584,24 @@ def test_site_check_fails_when_the_reference_vehicle_shows_no_parts(monkeypatch)
 
 
 def test_site_check_reads_past_a_reference_page_whose_vehicle_would_not_select_again(monkeypatch):
-    u = checker(monkeypatch, TAHOE, {TAHOE_CATS[0]: SelectionFailed("selecting the vehicle answered HTTP 502")})
+    u = checker(monkeypatch, TAHOE, {TAHOE_CATS[0]: SelectionFailed("the picker lists the vehicle but ...")})
     assert u._site_check(Conn(), 1, 99, 65) is None
     assert [url for url, _kw in u.calls] == [TAHOE_PARTS, *TAHOE_CATS]
+
+
+def test_site_check_says_so_when_no_page_of_the_reference_vehicle_could_be_read(monkeypatch):
+    refused = WrongVehicle("page shows no vehicle, not '2025 Chevrolet Tahoe LT 5.3L V8 - Gas'")
+    u = checker(monkeypatch, TAHOE, {url: refused for url in TAHOE_CATS})
+    stop = u._site_check(Conn(), 1, 99, 65)
+    assert stop.exit_code == 65 and "can't be read" in stop.reason and "WrongVehicle" in stop.reason
+    assert "no parts" not in stop.reason
+
+
+def test_site_check_with_the_select_request_down_is_an_outage_not_a_changed_site(monkeypatch):
+    down = SiteUnavailableError("vehicle selection answered HTTP 502: ''")
+    u = checker(monkeypatch, TAHOE, {TAHOE_CATS[0]: down})  # raised by selecting again for that page
+    stop = u._site_check(Conn(), 1, 99, 65)
+    assert stop.exit_code == 75 and "HTTP 502" in stop.reason
 
 
 def test_site_check_fails_when_the_reference_vehicles_parts_page_leads_elsewhere(monkeypatch):
@@ -658,13 +687,14 @@ def test_a_run_ending_on_failed_vehicles_checks_the_site_before_reporting_succes
     assert queue == [("reopen", [41, 42])]
 
 
-def test_the_end_check_without_a_vehicle_to_compare_with_stops_as_a_streak_would(monkeypatch, queue):
-    for kind, unchecked in (("failed", 65), ("gone", 65), ("empty", None)):
+def test_the_end_check_on_a_site_with_no_vehicle_to_compare_with_carries_on(monkeypatch, queue):
+    # One stale row on a new site must not stop every run: the rule for a run that read nothing covers it.
+    for kind in ("failed", "gone", "empty"):
         u = ending(monkeypatch)
         s = FailureStreaks()
         s.record(kind, 41, "x")
         u._check_before_reporting(Conn(), 1, s)
-        assert u.unchecked == [unchecked]
+        assert u.unchecked == [None] and queue == []
 
 
 def test_a_run_in_which_every_vehicle_failed_is_not_a_success_though_the_site_reads(monkeypatch, queue):
@@ -679,8 +709,58 @@ def test_a_run_in_which_every_vehicle_failed_is_not_a_success_though_the_site_re
     s.record("failed", 46, "WrongVehicle: page shows '2025 Mazda CX-5'")
     with pytest.raises(RunStopped) as stop:
         u._check_before_reporting(Conn(), 1, s)
-    assert stop.value.exit_code == 65 and stop.value.reason.startswith("6 vehicles failed and none was read")
-    assert queue == [("reopen", [41, 42, 43, 44, 45, 46])]
+    assert stop.value.exit_code == 65
+    assert stop.value.reason.startswith("6 vehicles failed for the first time and none was read")
+    assert queue == []  # the rows stay failed: nothing shows the fault isn't theirs
+
+
+def test_a_few_first_failures_in_a_run_that_read_nothing_are_enough(monkeypatch, queue):
+    # A fault at the end of a vehicle's pages takes a vehicle's time to show: a run meets only a few.
+    for failures, stops in ((MIN_UNREAD_RUN_FAILURES - 1, False), (MIN_UNREAD_RUN_FAILURES, True)):
+        u = ending(monkeypatch)
+        s = FailureStreaks()
+        for tid in range(failures):
+            s.record("failed", tid, "x")
+        if stops:
+            with pytest.raises(RunStopped):
+                u._check_before_reporting(Conn(), 1, s)
+        else:
+            u._check_before_reporting(Conn(), 1, s)
+
+
+def test_rows_that_had_failed_before_and_fail_again_are_no_news(monkeypatch, queue):
+    # A caught-up site: its few unreadable vehicles come back when their backoff lapses, with nothing else due.
+    u = ending(monkeypatch)
+    s = FailureStreaks()
+    for tid in range(41, 47):
+        s.record("failed", tid, "PageRetrievalError: too many dead category links", retry=True)
+    u._check_before_reporting(Conn(), 1, s)
+    assert s.new_failures == [] and queue == []
+
+
+def test_a_row_claimed_as_failed_counts_as_a_retry(monkeypatch, queue):
+    u = worker(monkeypatch, raising(WrongVehicle("x")))
+    s = FailureStreaks()
+    again, first = target(tid=8), target(tid=9)
+    again.status, first.status = "failed", "pending"
+    u._work_one(Conn(), 1, again, s)
+    u._work_one(Conn(), 1, first, s)
+    assert s.ids["failed"] == [8, 9] and s.new_failures == [9]
+
+
+def test_a_run_the_deadline_ended_reads_no_more_pages_and_still_must_have_read_a_vehicle(monkeypatch, queue):
+    # No time is left for a site check: the Job is killed soon after the deadline, with nothing recorded.
+    u = ending(monkeypatch)
+    u.deadline = datetime.now(timezone.utc).replace(tzinfo=None)
+    s = FailureStreaks()
+    s.record("failed", 41, "x")
+    u._check_before_reporting(Conn(), 1, s)
+    assert u.checks == []
+    s.record("failed", 42, "x")
+    s.record("failed", 43, "x")
+    with pytest.raises(RunStopped) as stop:
+        u._check_before_reporting(Conn(), 1, s)
+    assert stop.value.exit_code == 65 and u.checks == []
 
 
 def test_failed_vehicles_among_ones_that_read_are_bad_rows_and_the_run_a_success(monkeypatch, queue):
