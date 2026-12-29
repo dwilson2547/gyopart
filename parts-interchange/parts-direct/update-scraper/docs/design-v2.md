@@ -7,7 +7,9 @@ Status (2026-10-11): **built and live in prod** for 16 manufacturer sites under 
 stopped every site (issue `docs/issues/2026_12_28_parts_direct_vehicle_moved_into_session.md` at the gyopart
 root). §3.3, §3.4 and §3.6 describe the crawl as rebuilt for that. ✅ In prod since 2026-12-29 (image
 `aad84c1a…`): prod reads the new storefront and has written vehicles. ⚠ Most prod runs are stopped by
-Cloudflare's "Verify you are human" challenge on the VPN exits; that is open (the issue's *Prod, 2026-12-29*).
+Cloudflare's "Verify you are human" challenge on the VPN exits, and ten of the thirteen jobs the storefront
+change had stopped were Suspended again the same day when their probe runs failed on it; that is open (the
+issue's *Prod, 2026-12-29*).
 Page text is read without what a site's ad script adds to the rendered page (`without_ad_annotations` in
 `utils/CachedParser.py`; Ford's store runs one, and it put its own text inside the tile).
 

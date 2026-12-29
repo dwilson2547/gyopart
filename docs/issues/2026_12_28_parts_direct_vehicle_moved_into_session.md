@@ -1,6 +1,6 @@
 # parts-direct: the storefront moved the vehicle into the session, and every site stopped
 
-**Date:** 2026-12-28 · **Status:** the storefront change is fixed and in prod since 2026-12-29 (the ten vehicles are re-queued), and prod has written vehicles again. **Prod is not healthy:** most prod runs are stopped by Cloudflare's "Verify you are human" challenge on the VPN exits, which is open (see *Prod, 2026-12-29*)
+**Date:** 2026-12-28 · **Status:** the storefront change is fixed and in prod since 2026-12-29 (the ten vehicles are re-queued), and prod has written vehicles again (49 by 18:39 UTC that day). **Prod is not healthy:** Cloudflare's "Verify you are human" challenge on the VPN exits stopped 37 of 41 run attempts, and ten of the thirteen jobs it had stopped are Suspended again. That is open (see *Prod, 2026-12-29*)
 
 ## Symptom
 
@@ -187,8 +187,10 @@ What that did to the data, as far as it was measured:
 - The last three rows are a handful of pages each: the session had the vehicle selected (its old URL set
   it), and the few unnamed pages are the edge-cached copies described above.
 
-**Repair (✅ re-queued 2026-12-29 07:36 UTC, owner's go-ahead; ⬜ none re-scraped yet at 08:31):** the ten rows were
-set back to `pending`. Writing a vehicle
+**Repair (✅ re-queued 2026-12-29 07:36 UTC, owner's go-ahead; ⬜ 2 of 10 re-scraped by 18:39 UTC):** the ten rows were
+set back to `pending`. The two BMWs were written again that day: the 530i holds 1,688 parts (1,681 before)
+and the X5 4.6is 1,251 (1,435 before, 211 of its 374 pages having named no vehicle). The other eight are
+`pending` under jobs that are Suspended again (see *Prod, 2026-12-29*). Writing a vehicle
 replaces its part links and diagrams in one transaction (`writer.write_vehicle`: `DELETE FROM car_parts WHERE
 car_id = …`, then the scrape's parts), and the new crawl reads under new cache keys, so none of the pages
 above is used again. Part rows first created from those pages stay; they are real parts of the make, only
@@ -293,7 +295,8 @@ image change gave the 13 Suspended jobs a probe run each, five at a time.
 - **11 of the 16 runs ended with exit 75** on Cloudflare challenge pages (BMW, Ford twice, GM, Hyundai,
   Kia, Mazda, Mopar, Nissan, Porsche, Toyota), after anything from no page (Kia) to 18 minutes of reading
   (GM). Five were still running at 08:31 (Audi, BMW, GM, Jaguar, VW). Exit 75 is retried by the operator,
-  and the pages read stay cached under the vehicle's key.
+  three attempts to a run, and the pages read stay cached under the vehicle's key. (What the third failed
+  attempt does was left out here until 18:39 UTC: *The rest of the day*, below.)
 - **Ford pages were rejected as another vehicle's**: "page shows '2024 Ford Maverick Ford Parts Online XL
   2.5L L4 - Electric/Gas'". Ford's store runs Google's ad script (AdSense "ad intents"), which rewrites the
   rendered page: it turns words of the page's own text into links (`a.google-anno`, the word kept in
@@ -333,14 +336,58 @@ alternate "wait 30 s" and "load the homepage" before the retry over a few dozen 
 then never got far enough to tell: yesterday's 7 runs that reported success found nothing due and made no
 request), and whether five runs at once make it worse.
 
+**The rest of the day** (07:36 to 18:39 UTC; every run pod's log, the jobs' status events and
+`scrape_target`, read at 18:39):
+
+- **Ten of the thirteen jobs are Suspended again**, since 10:09 to 12:39 UTC: Ford, GM, Hyundai, Jaguar,
+  Kia, Mazda, Mopar, Nissan, Porsche, Toyota. The run each got from the image change was a probe run. All
+  three of its attempts ended 75 on the challenge, and a failed probe puts the job back to Suspended (the
+  jobs' events read `Degraded → Suspended, TempFail`; scrape-job-manager `docs/design.md` §5.7). A
+  Suspended job runs again only on a `scrape.danwils.com/resume` annotation or an image change.
+  ❌ Until 18:39 UTC this document, and the report made at 08:39, said only that exit 75 is retried, which
+  reads as if those jobs carry on. They do not.
+- **41 attempts had work to do, and 37 ended 75 on a challenge page.** 26 of the 37 ended within 12
+  minutes of starting, 15 of them without a first page ("site unavailable at session start"). Two attempts
+  ran to their 8 h deadline and exited 0 (Audi, 6 vehicles; VW, 9), with no line of their logs naming the
+  challenge page. Two were still running (BMW's third attempt, 7 h in; Audi's third, 2 h in).
+- **49 vehicles written:** BMW 17, Audi 11, VW 10, Jaguar 5, GM 4, Hyundai 2. 15 of them came from five
+  attempts that were then stopped by a challenge and counted as failed (Jaguar's first wrote five; its next
+  two never got a first page, and the job was Suspended).
+- **The exit is not the whole of it.** Each attempt logs its exit address.
+  - `216.203.56.66` was challenged on Kia (08:00), Ford (08:05) and Porsche (08:11), each within five
+    minutes, and from 08:16 read VW for 7 h 50 min.
+  - `66.179.141.21`: Ford was challenged after 8 minutes (07:40), Jaguar read five vehicles in 95 minutes
+    (07:48).
+  - `95.173.220.136` was challenged at the first page on six sites of six (Ford, Jaguar, Kia, Mopar,
+    Nissan, Porsche; 10:04 to 11:38), `45.144.113.8` on four of four (09:23 to 09:47).
+
+  ⚠ Hypothesis: the challenge is decided per site and exit address, and some addresses are refused by every
+  site. For: the four addresses above. Against: nothing separates "per site" from "per moment" here, since
+  no site was asked from two addresses at the same time. The check: one first-page load of every site from
+  each of the five exits, at the same time, a few times over a day.
+- **Ford on the image with the ad-script fix:** one attempt (10:04; its first two ran the image before it,
+  by their pods' image), stopped at the first page. ⬜ Still not seen working on Ford in prod.
+- **Failures that were not the challenge**, in the five longest runs' logs: one Audi vehicle failed on
+  another Cloudflare page ("Attention Required! … Sorry, you have been blocked", once), one BMW vehicle on
+  an HTTP 502. The other attempts' logs were read for their exit address, their result line and their
+  challenge lines only.
+- **A run's item count includes vehicles it then puts back.** Hyundai's third attempt reported `items: 5`:
+  two written and three found with no catalogue, and the failed site check put those three back to
+  `pending`. The operator shows 5 for it. Not fixed.
+
 ## Not done
 
-- **Cloudflare's challenge on the VPN exits has no fix.** Until it has one, a prod run reads for a few
-  minutes to a few tens of minutes and stops with 75; vehicles do get written (two in the first hour), far
-  slower than the backlog needs. Options not tried: an egress Cloudflare trusts more than these VPN
-  addresses, fewer runs at once, a slower pace per exit.
+- **Cloudflare's challenge on the VPN exits has no fix.** Most attempts stop with 75 within minutes, a few
+  read for hours, and a job whose probe run fails three times is Suspended again: ten are, and stay so
+  until resumed or until the image changes. 49 vehicles were written in the first 11 hours, with about
+  6,850 queued. Options not tried: an egress Cloudflare trusts more than these VPN addresses, fewer runs at
+  once, a slower pace per exit.
+- **A run that writes vehicles and is then stopped by a challenge counts as a failed attempt**, the same as
+  one that read nothing. With challenges this frequent that suspends jobs that are making progress.
+  Whether such a run should end as a success is not decided.
 - **The ad-script fix is not seen working on Ford in prod** (above).
-- **The ten re-queued vehicles are not re-scraped yet** (all `pending` at 08:31 UTC).
+- **Eight of the ten re-queued vehicles are not re-scraped** (`pending` at 18:39 UTC, their jobs Suspended).
+- **A run's item count includes the vehicles a failed site check puts back** (above).
 - **The one refusal of fetched tokens is not explained** and was not caught again (1 of 65 sessions
   before the wait for the first page existed). The wait guards against the measured cause; whether it
   covers that case is a hypothesis. If a refusal happens anyway the crawl takes a new token, then a new
@@ -382,6 +429,10 @@ request), and whether five runs at once make it worse.
   read, run it once on a large site through the prod egress, or expect the first prod hour to be the test.
 - What a rendered page holds is not only what the site wrote. Third-party scripts edit the DOM, and the
   stored page is the edited one.
+- "Retried" has an end. Exit 75 gets three attempts, and on a probe run the third failure suspends the job
+  again. The first hour after the promotion showed runs retrying; the jobs were Suspended two to four hours
+  later, and nobody looked until ten hours on. After a fix goes to Suspended jobs, read their phase again
+  once the retries have had time to run out.
 - A fake that accepts anything proves nothing about the library behind it. The wait for the first page
   passed its unit tests and failed its first live run: Playwright sets an attribute on its event
   handlers, and one of them was a built-in method.
