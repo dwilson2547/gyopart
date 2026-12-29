@@ -213,7 +213,8 @@ written to webcache, and a webcache hit that fails validation is deleted (alread
 | the picker lists the vehicle but the site won't select it; its parts page leads elsewhere; a page still names another vehicle, or none, after selecting it again (§3.6) | target `failed` (retried with backoff: a hiccup, not a dropped vehicle) | — |
 | the parts page has the category sidebar but no part categories, or leads to the model's aftermarket categories (`?brandType=aftermarket`) | target `no_catalog`; continue | — |
 | streaks since the last vehicle written with parts: 5 failed, 25 gone, 10 empty (`no_catalog` or written without parts) | site check: reads normally → continue, that streak's limit doubles; it doesn't → stop | 65 (75 if the site is unavailable) |
-| the run ends normally (queue empty, vehicle limit) with such a streak still open, however short (since 2026-12-28) | site check: reads normally → exit 0; it doesn't → stop | 65 (75 if the site is unavailable) |
+| the run ends (queue empty, vehicle limit, deadline) with such a streak still open, however short (since 2026-12-28) | site check: reads normally → exit 0; it doesn't → stop | 65 (75 if the site is unavailable) |
+| the run ends with 5 or more vehicles failed and none written with parts, the site check passing (since 2026-12-29) | stop; the failed rows go back to `pending` | 65 |
 | `SCRAPE_DEADLINE` reached / queue empty | normal stop | 0 |
 
 This is the rule the 2024 scrape lacked: an outage page cost seconds and a real vehicle hours, so the
@@ -233,8 +234,9 @@ scraped first, can all be empty. Until then a vehicle handed back by a stop was 
 The empty streak is the guard for a markup change, which would otherwise read every vehicle as having
 nothing to sell, and with refresh off no `no_catalog` or `done` row is looked at again.
 
-**Two ways a broken site read as a healthy job (closed 2026-12-28).** Both were seen in prod after the
-storefront change (issue `docs/issues/2026_12_28_parts_direct_vehicle_moved_into_session.md`):
+**Three ways a broken run read as a healthy job (closed 2026-12-28/29).** The first two were seen in prod
+after the storefront change, the third in the first dev run of the fix (issue
+`docs/issues/2026_12_28_parts_direct_vehicle_moved_into_session.md`):
 - A queue shorter than the failed-streak limit never reached a site check, so the run ended "queue empty",
   exit 0, with every vehicle failed (Volvo: 2 vehicles, both `UnrecognisedPage`, recorded Succeeded with 0
   items). A run that ends normally with a streak open now runs the site check before it reports.
@@ -242,6 +244,11 @@ storefront change (issue `docs/issues/2026_12_28_parts_direct_vehicle_moved_into
   opening a browser, and the operator mailed that the job had recovered (Mercedes: DataError on 12-27,
   "nothing due" on 12-28 with its 6 failed rows waiting). A stop after a failed site check now puts the
   failed rows back to `pending` too, so the next run meets the site again.
+- The site check reads a reference vehicle's first three category pages, so it passes when the fault is
+  further in: every Mazda CX-5 failed on one stale category page of ~340 (§3.6), the streak's check
+  passed, and the run would have ended at its deadline with exit 0 and 0 items. A run in which 5 or more
+  vehicles failed and none was written with parts now stops as broken and gives those rows back. The cost
+  is a false alarm when a short queue holds only rows that really cannot be read.
 
 ### 3.5 Writing a vehicle
 
@@ -291,17 +298,23 @@ has selected, or of every trim and engine of the model when it has selected none
   whose tile names another vehicle, or none, is never parsed or cached: the vehicle is selected again and
   the page read once more, live; still wrong fails the vehicle.
 - **Cache per vehicle.** The webcache key is the URL plus `#{trim}--{engine}`, since the URL alone is the
-  model's. The parts page is fetched with a throwaway query: Cloudflare caches it by URL for a day
-  (`s-maxage=86400`), holding whichever session rendered it first (✅ GM: an unselected render came back to
-  a selected session as a cache HIT, 2026-12-28). Category pages are `no-store`.
+  model's.
+- **Past the edge cache.** Every vehicle page is fetched with a throwaway query (`?_=<ms>`). Cloudflare
+  caches these pages by URL for a day (`s-maxage=86400`) and serves the copy to every session: the parts
+  page always (✅ GM: an unselected render came back to a selected session as a HIT, 2026-12-28), a
+  category page whenever a session with **no** vehicle selected has loaded it; for a session with one it is
+  `no-store` (✅ Mazda 2025 CX-5 `body--interior-trim-roof`, 2026-12-29: HIT, 73,972 s old, empty tile;
+  with the query BYPASS and the right trim). The first dev run read only the parts page this way, and
+  every CX-5 failed on that one category page of ~340. The tile check is what kept the stale page out.
 - **Gone.** When the site won't select a vehicle, the picker's engine list for that trim decides: not
   listed → **`gone`** (never claimed again, and back to `pending` if discovery lists that same vehicle
   again), listed → `failed`. This replaces reading a vehicle URL's redirect (its model page, another
   vehicle, "Page Not Found", the trims picker), which is how renamed slugs showed until 2026-12-28.
 - **Nothing to sell.** The parts page leads to the model's aftermarket categories
-  (`…/categories?brandType=aftermarket`): `no_catalog` (✅ GM 2027 Sierra 1500 AT4 diesel, whose picker
-  entry says `has_parts: "0"`, 2026-12-28). So is a parts page that stays put with the category sidebar
-  and no part categories.
+  (`…/categories?brandType=aftermarket`): `no_catalog`, on the redirect alone (✅ GM 2027 Sierra 1500 AT4
+  diesel, whose picker entry says `has_parts: "0"`, 2026-12-28; Mopar 2023 Fiat 500X and Durango Pursuit,
+  Mazda 2026 Mazda 3, 2026-12-29). So is a parts page that stays put with the category sidebar and no part
+  categories (✅ Toyota 2023 bZ4X XLE, 2026-12-29).
 - `page_url`, and `car.url` after it, now hold the model year's page. Rows not scraped since the change
   keep the old address, which nothing reads: in all 55,717 prod rows it was exactly the five fields joined
   (✅ 2026-12-28), so nothing is lost by addressing vehicles from the fields.

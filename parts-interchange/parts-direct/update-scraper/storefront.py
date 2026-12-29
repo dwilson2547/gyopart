@@ -55,7 +55,9 @@ def _only(*classes: str) -> SoupStrainer:
         value.split() if isinstance(value, str) else value))
 
 
-_TILE = _only("selected-vehicle-name", "selected-vehicle-detail")
+# The "My Garage" tile: the model year, and the selected trim and engine (empty with none selected).
+TILE_NAME, TILE_DETAIL = "selected-vehicle-name", "selected-vehicle-detail"
+_TILE = _only(TILE_NAME, TILE_DETAIL)
 _SIDEBAR = _only(CATEGORY_SIDEBAR)
 
 
@@ -89,7 +91,7 @@ def page_key(url: str, trim: str, engine: str) -> str:
 
 def select_form(year, make: str, model: str, trim: str, engine: str) -> dict:
     return {"year": str(year), "make": make, "model": model, "trim": trim, "engine": engine,
-            "page": "oem-catalog", "path": f"/v/{year}/{make}/{model}"}
+            "page": "oem-catalog", "path": model_url("", year, make, model)}
 
 
 def _text(*parts) -> str:
@@ -121,8 +123,8 @@ def shown_vehicle(html: str) -> str:
     vehicle selected the tile names only the model year ("2026 GMC Sierra 1500"), and the page lists the
     whole model's parts; "" for a page without the tile."""
     soup = BeautifulSoup(html, "html.parser", parse_only=_TILE)
-    name = soup.find(class_="selected-vehicle-name")
-    detail = soup.find(class_="selected-vehicle-detail")
+    name = soup.find(class_=TILE_NAME)
+    detail = soup.find(class_=TILE_DETAIL)
     return _text(name.get_text(" ") if name else "", detail.get_text(" ") if detail else "")
 
 

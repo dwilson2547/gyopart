@@ -21,7 +21,7 @@ def parts_page(base_url, t):
 
 
 def tile(shown):
-    return f'<p class="selected-vehicle-name">{shown}</p>'
+    return f'<p class="{storefront.TILE_NAME}">{shown}</p>'
 
 
 def fake_site(base_url, pages, parser, final_urls=None, shows=None, shown=SHOWN, deadline=False):
@@ -49,7 +49,7 @@ def fake_site(base_url, pages, parser, final_urls=None, shows=None, shown=SHOWN,
             seen = shows.get(url, shown)
             if isinstance(seen, list):
                 seen = seen.pop(0)
-            shown_page = result if "selected-vehicle-name" in result else tile(seen) + result
+            shown_page = result if storefront.TILE_NAME in result else tile(seen) + result
             problem = accept(shown_page, final_urls.get(url, url))
             if problem is not None:
                 raise problem

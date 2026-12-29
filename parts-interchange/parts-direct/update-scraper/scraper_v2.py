@@ -1363,8 +1363,8 @@ class UpdaterV2:
                 raise RunStopped(stop.exit_code, f"{'; '.join(streaks.describe(k) for k in kinds)}; {stop.reason}")
         if not streaks.read and len(streaks.failed) >= MAX_CONSECUTIVE_FAILURES:
             self._reopen(conn, streaks.failed)
-            raise RunStopped(65, f"{len(streaks.failed)} vehicles failed and none was read this run, though the "
-                                 f"site check passes; last: {streaks.last.get('failed')}")
+            raise RunStopped(65, f"{len(streaks.failed)} vehicles failed and none was read this run, which the "
+                                 f"site check does not explain; last: {streaks.last.get('failed')}")
 
     def _hand_back(self, conn, t: Target) -> None:
         conn.rollback()

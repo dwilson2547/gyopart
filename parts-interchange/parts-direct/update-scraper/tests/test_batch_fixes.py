@@ -10,7 +10,6 @@ from playwright.sync_api import Error as PlaywrightError
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import discovery  # noqa: E402
-import scraper_v2  # noqa: E402
 from fake_site import fake_site, parts_page, target  # noqa: E402
 from scraper_v2 import CONTENT_ATTEMPTS, RunStats, UpdaterV2  # noqa: E402
 
