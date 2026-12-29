@@ -524,6 +524,40 @@ def test_deadline_mid_vehicle_hands_it_back(monkeypatch, queue):
     assert queue == [("release", 4)]
 
 
+def out_of_time(*_a):
+    raise DeadlineReached()
+
+
+def test_deadline_during_the_site_check_for_a_vehicle_hands_the_vehicle_back(monkeypatch, queue):
+    # The check did not say the site reads normally: the vehicle is not recorded failed on that.
+    u = worker(monkeypatch, raising(SiteUnavailableError("the select request answered HTTP 502: ''")))
+    u._site_check = out_of_time
+    s = FailureStreaks()
+    assert u._work_one(Conn(), 1, target(tid=4), s) == "deadline"
+    assert queue == [("release", 4)] and u.stats.stop_reason == "deadline" and s.ids["failed"] == []
+
+
+def test_deadline_during_the_site_check_for_a_streak_puts_the_streak_back(monkeypatch, queue):
+    # Gone rows are never claimed again: a streak nothing confirmed must not stay gone.
+    u = worker(monkeypatch, raising(VehicleGone("model page")))
+    s = FailureStreaks()
+    for tid in range(MAX_CONSECUTIVE_GONE - 1):
+        assert u._work_one(Conn(), 1, target(tid=tid), s) == "next"
+    u._site_check = out_of_time
+    assert u._work_one(Conn(), 1, target(tid=MAX_CONSECUTIVE_GONE - 1), s) == "deadline"
+    assert queue[-1] == ("reopen", list(range(MAX_CONSECUTIVE_GONE)))
+    assert s.limit["gone"] == MAX_CONSECUTIVE_GONE and u.stats.stop_reason == "deadline"  # not passed
+
+
+def test_deadline_during_the_end_check_ends_the_run_like_any_deadline(monkeypatch, queue):
+    u = ending(monkeypatch)
+    u._site_check = out_of_time
+    s = FailureStreaks()
+    s.record("failed", 41, "UnrecognisedPage: the vehicle's parts page has no category list")
+    u._check_before_reporting(Conn(), 1, s)
+    assert queue == []
+
+
 # ── the site check itself ──────────────────────────────────────────────────────────────────
 
 
@@ -604,11 +638,12 @@ def test_site_check_with_the_select_request_down_is_an_outage_not_a_changed_site
     assert stop.exit_code == 75 and "HTTP 502" in stop.reason
 
 
-def test_site_check_cut_short_by_the_deadline_decides_nothing(monkeypatch):
+def test_site_check_cut_short_by_the_deadline_says_so_and_decides_nothing(monkeypatch):
     def out_of_time(_t):
         raise DeadlineReached()
     u = checker(monkeypatch, TAHOE, select=out_of_time)
-    assert u._site_check(Conn(), 1, 99, 65) is None  # the run's loop ends it on the deadline
+    with pytest.raises(DeadlineReached):  # not None: that would read as a site that reads normally
+        u._site_check(Conn(), 1, 99, 65)
 
 
 def test_site_check_fails_when_the_reference_vehicles_parts_page_leads_elsewhere(monkeypatch):

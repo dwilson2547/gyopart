@@ -109,11 +109,12 @@ SESSION_START_WAIT_S = 60
 SESSION_SETTLE_QUIET_S = 1.0
 SESSION_SETTLE_MAX_S = 20
 # A refused token or select request: this storefront answers 403 with an empty body (Laravel answers a
-# lapsed token 419). REFUSED_WAIT_S, then once more with a new token; then a new session, of which a run
-# opens MAX_SELECT_SESSIONS for this, and none once one did not cure it.
+# lapsed token 419). REFUSED_WAIT_S, then once more with a new token; then a new session. One that cures
+# the refusal costs nothing more; after MAX_UNCURED_SESSIONS that did not, the run opens no more for
+# this: the refusals are not the session's, and each new one throws the Cloudflare clearance away.
 REFUSED = (401, 403, 419)
 REFUSED_WAIT_S = 5
-MAX_SELECT_SESSIONS = 2
+MAX_UNCURED_SESSIONS = 2
 
 
 # The image CDNs are Cloudflare in front of these origins, which serve the same files (byte-identical,
@@ -278,6 +279,14 @@ class RunStopped(Exception):
         super().__init__(reason)
         self.exit_code = exit_code
         self.reason = reason
+
+
+@dataclass
+class SiteRequests:
+    """A session's requests to its site while they are watched (UpdaterV2._site_requests): those with no
+    answer yet, and when the last one was asked or answered."""
+    unanswered: set = field(default_factory=set)
+    last: float = field(default_factory=lambda: time.monotonic())
 
 
 class PageCrashed(Exception):
@@ -456,7 +465,7 @@ class UpdaterV2:
         self.recheck_years = recheck_years
         self.recent_from_year: Optional[int] = None  # set by run(): first model year rechecked
         self._site_checks = 0
-        self._select_sessions_left = MAX_SELECT_SESSIONS
+        self._uncured_sessions = 0
         self.stats = RunStats()
 
         self.web_cache = WebCacheClient(os.environ["WEBCACHE_URL"])
@@ -551,44 +560,55 @@ class UpdaterV2:
         self._context = self._browser.new_context(viewport=None, locale="en-US")
         self._page = None
         self._new_page()
-        with self._site_requests() as unanswered:
+        with self._site_requests() as requests_seen:
             self._navigate(self.base_url)  # homepage first: clears Cloudflare once for the whole session
-            self._settle(unanswered)
+            self._settle(requests_seen)
 
     @contextlib.contextmanager
     def _site_requests(self):
-        """The session's requests to the site that have no answer yet: a set, kept current while inside.
-        Only the site's own: its pages' other traffic may never go quiet (_navigate_once)."""
-        site, unanswered = urlparse(self.base_url).netloc, set()
+        """The session's requests to the site, watched while inside (SiteRequests). Only the site's own:
+        its pages' other traffic may never go quiet (_navigate_once). The handlers are functions of ours
+        because Playwright sets an attribute on its handlers, which a built-in method does not take."""
+        site, seen = urlparse(self.base_url).netloc, SiteRequests()
 
         def asked(request):
             if urlparse(request.url).netloc == site:
-                unanswered.add(request)
+                seen.unanswered.add(request)
+                seen.last = time.monotonic()
 
-        def answered(request):  # a function of ours: Playwright sets an attribute on its handlers
-            unanswered.discard(request)
-        events = (("request", asked), ("requestfinished", answered), ("requestfailed", answered))
+        def answered(request):
+            if request in seen.unanswered:
+                seen.unanswered.discard(request)
+                seen.last = time.monotonic()
+
+        def tab_replaced(_page):  # a crashed tab's requests are never answered
+            seen.unanswered.clear()
+        events = (("request", asked), ("requestfinished", answered), ("requestfailed", answered),
+                  ("page", tab_replaced))
         for event, handler in events:
             self._context.on(event, handler)
         try:
-            yield unanswered
+            yield seen
         finally:
             for event, handler in events:
                 self._context.remove_listener(event, handler)
 
-    def _settle(self, unanswered: set) -> None:
+    def _settle(self, seen: SiteRequests) -> None:
         """Wait until the site has answered every request of a new session's first page, so that the
         session cookie is the one the session keeps (SESSION_SETTLE_QUIET_S: why)."""
-        step_s = 0.25
-        quiet = waited = 0.0
-        while quiet < SESSION_SETTLE_QUIET_S and waited < SESSION_SETTLE_MAX_S:
-            busy = bool(unanswered)
-            self._page.wait_for_timeout(step_s * 1000)  # Playwright delivers the request events meanwhile
-            waited += step_s
-            quiet = 0.0 if busy or unanswered else quiet + step_s
-        if quiet < SESSION_SETTLE_QUIET_S:
-            print(f"  {len(unanswered)} request(s) of the session's first page still unanswered after "
-                  f"{SESSION_SETTLE_MAX_S}s; going on", flush=True)
+        from playwright.sync_api import Error as PlaywrightError
+        started = time.monotonic()
+        while seen.unanswered or time.monotonic() - seen.last < SESSION_SETTLE_QUIET_S:
+            if time.monotonic() - started >= SESSION_SETTLE_MAX_S:
+                print(f"  the session's first page was still making requests after {SESSION_SETTLE_MAX_S}s "
+                      f"({len(seen.unanswered)} unanswered); going on", flush=True)
+                return
+            try:
+                self._page.wait_for_timeout(250)  # Playwright delivers the request events meanwhile
+            except PlaywrightError as ex:
+                if "crashed" in str(ex).lower():
+                    raise PageCrashed(str(ex).splitlines()[0]) from ex
+                raise
 
     def _new_page(self) -> None:
         """Replace the tab, keeping the context (and its cookies). Closing a crashed tab may fail."""
@@ -815,14 +835,13 @@ class UpdaterV2:
             self._check_deadline()
             time.sleep(REFUSED_WAIT_S)
             what, status, body = self._select_once(form)
-        if status in REFUSED and self._select_sessions_left:
+        if status in REFUSED and self._uncured_sessions < MAX_UNCURED_SESSIONS:
             print(f"  {what} answered {status} again; once more in a new session", flush=True)
             self._check_deadline()
-            self._select_sessions_left -= 1
             self._start_session()
             what, status, body = self._select_once(form)
             if status in REFUSED:
-                self._select_sessions_left = 0  # not the session's, then: no more of them this run
+                self._uncured_sessions += 1
         shown = storefront.selected(body, t.year, t.make, t.model, t.trim, t.engine) if status == 200 else None
         if shown:
             return shown
@@ -1114,7 +1133,9 @@ class UpdaterV2:
         by the next run, which stopped on it again.
 
         unchecked: the exit code to stop with when there is no vehicle with parts to compare with yet (a
-        new site), as before the check existed; None to carry on once the homepage reads."""
+        new site), as before the check existed; None to carry on once the homepage reads.
+
+        Raises DeadlineReached when the deadline cuts it short: nothing was learned either way."""
         self._site_checks += 1
         if self._site_checks > MAX_SITE_CHECKS:
             return RunStopped(75, f"site already checked {MAX_SITE_CHECKS} times this run")
@@ -1145,9 +1166,8 @@ class UpdaterV2:
             return RunStopped(65, f"site check: site moved: {ex}")
         except RunStopped as ex:
             return ex
-        except DeadlineReached:  # nothing learned, and no time to learn it: the run ends on its deadline
-            print("  site check cut short by the deadline", flush=True)
-            return None
+        except DeadlineReached:  # nothing learned: the caller must not read that as a site that reads normally
+            raise
         except Exception as ex:  # noqa: BLE001 — can't tell: stop as transient, as before the check existed
             return RunStopped(75, f"site check failed: {type(ex).__name__}: {str(ex)[:200]}")
         if problems[-1] is not None:
@@ -1256,11 +1276,13 @@ class UpdaterV2:
                 self._open_session()
                 self.parser.check_page(self._content())
                 return
-            except (SiteUnavailableError, vpn.VpnUnavailable) as ex:
+            except (SiteUnavailableError, vpn.VpnUnavailable, PageCrashed) as ex:
                 if attempt == SESSION_START_ATTEMPTS:
                     raise
+                self._check_deadline()  # a session is also opened mid-run, for a refused selection
                 print(f"session start failed ({ex}); trying again in {SESSION_START_WAIT_S}s", flush=True)
                 time.sleep(SESSION_START_WAIT_S)
+                self._check_deadline()
 
     def run(self) -> RunStats:
         try:
@@ -1303,8 +1325,8 @@ class UpdaterV2:
         try:
             try:
                 self._start_session()
-            except (SiteUnavailableError, vpn.VpnUnavailable) as ex:
-                raise RunStopped(75, f"site unavailable at session start: {ex}") from ex
+            except (SiteUnavailableError, vpn.VpnUnavailable, PageCrashed, DeadlineReached) as ex:
+                raise RunStopped(75, f"site unavailable at session start: {type(ex).__name__}: {ex}") from ex
             except (Browser403Error, Browser429Error) as ex:
                 raise RunStopped(65, f"blocked at session start: {ex}") from ex
             except SiteMoved as ex:
@@ -1389,10 +1411,7 @@ class UpdaterV2:
             self._hand_back(conn, t)  # stopped mid-vehicle (e.g. repeated tab crashes): it goes again
             raise
         except DeadlineReached:
-            self._hand_back(conn, t)
-            self.stats.stop_reason = "deadline"
-            print("  deadline reached mid-vehicle: released, it goes again next run", flush=True)
-            return "deadline"
+            return self._released_at_deadline(conn, t)
         except NoCatalog:
             conn.rollback()
             with conn.cursor() as cur:
@@ -1418,7 +1437,10 @@ class UpdaterV2:
         except self.SITE_ERRORS as ex:
             conn.rollback()
             # Without a vehicle to compare with, the stop it always was: unavailable 75, blocked / moved 65.
-            stop = self._site_check(conn, mfr_id, t.id, 75 if isinstance(ex, SiteUnavailableError) else 65)
+            try:
+                stop = self._site_check(conn, mfr_id, t.id, 75 if isinstance(ex, SiteUnavailableError) else 65)
+            except DeadlineReached:  # the site's trouble or the row's: not known, and no time to find out
+                return self._released_at_deadline(conn, t)
             if stop is not None:
                 self._hand_back(conn, t)
                 self._reopen(conn, streaks.rows())
@@ -1434,12 +1456,26 @@ class UpdaterV2:
         if kind and streaks.record(kind, t.id, what, retry=t.status == "failed"):
             # Without a vehicle to compare with: failed and gone streaks stop as they always did; a new
             # site's newest years can all be empty, so that streak carries on once the homepage reads.
-            stop = self._site_check(conn, mfr_id, t.id, None if kind == "empty" else 65)
+            try:
+                stop = self._site_check(conn, mfr_id, t.id, None if kind == "empty" else 65)
+            except DeadlineReached:
+                # A streak this long that nothing confirmed is not left as recorded: gone and empty rows
+                # are never claimed again.
+                self._reopen(conn, streaks.rows())
+                self.stats.stop_reason = "deadline"
+                print("  deadline reached during the site check", flush=True)
+                return "deadline"
             if stop is not None:
                 self._reopen(conn, streaks.rows())
                 raise RunStopped(stop.exit_code, f"{streaks.describe(kind)}; {stop.reason}")
             streaks.passed(kind)
         return "next"
+
+    def _released_at_deadline(self, conn, t: Target) -> str:
+        self._hand_back(conn, t)
+        self.stats.stop_reason = "deadline"
+        print("  deadline reached mid-vehicle: released, it goes again next run", flush=True)
+        return "deadline"
 
     def _reopen(self, conn, target_ids: list[int]) -> None:
         """Undo what a site that failed its check may have made of these rows (FailureStreaks.rows)."""
@@ -1469,7 +1505,10 @@ class UpdaterV2:
         than the limit can still fail them all and report success."""
         kinds = streaks.open_kinds()
         if kinds and not self._deadline_near() and self._site_checks < MAX_SITE_CHECKS:
-            stop = self._site_check(conn, mfr_id, 0, None)  # a new site with nothing to compare: the rule below
+            try:
+                stop = self._site_check(conn, mfr_id, 0, None)  # a new site with nothing to compare: the rule below
+            except DeadlineReached:  # as at a deadline: no time to ask, and the queue is met again next run
+                stop = None
             if stop is not None:
                 self._reopen(conn, streaks.rows())
                 raise RunStopped(stop.exit_code, f"{'; '.join(streaks.describe(k) for k in kinds)}; {stop.reason}")

@@ -8,10 +8,13 @@ from datetime import datetime
 
 import pytest
 from fake_site import GM
+from playwright.sync_api import Error as PlaywrightError
 
 import scraper_v2
 import storefront
-from scraper_v2 import DeadlineReached, SelectionFailed, UnrecognisedPage, UpdaterV2, VehicleGone, WrongVehicle
+from scraper_v2 import (
+    DeadlineReached, PageCrashed, SelectionFailed, UnrecognisedPage, UpdaterV2, VehicleGone, WrongVehicle,
+)
 from utils.CachedParser import CachedParser
 from utils.Exceptions import Browser403Error, Browser429Error, SiteUnavailableError
 from writer import Target
@@ -134,7 +137,7 @@ def selector(monkeypatch, answers, listed=None, **page):
     u.parser = CachedParser(GM)
     u.request_auth = Auth()
     u._page = Page(answers, **page)
-    u.deadline, u._select_sessions_left = None, scraper_v2.MAX_SELECT_SESSIONS
+    u.deadline, u._uncured_sessions = None, 0
     u.navigated, u.slept, u.picker_asked, u.sessions_opened = [], [], [], []
     u._navigate_retrying = lambda url: u.navigated.append(url)
     u._start_session = lambda: u.sessions_opened.append(len(u._page.posts))
@@ -235,32 +238,31 @@ def test_a_selection_refused_with_two_tokens_gets_a_new_session(monkeypatch):
     u = selector(monkeypatch, [answer(403), answer(403), answer(200, SELECT_OK)], tokens=("a", "b", "c"))
     assert u._select(SLE) == SHOWN
     assert u.sessions_opened == [2] and [post[2] for post in u._page.posts] == ["a", "b", "c"]
-    assert u._select_sessions_left == scraper_v2.MAX_SELECT_SESSIONS - 1
 
 
-def test_a_selection_still_refused_in_a_new_session_fails_the_vehicle_and_opens_no_more_sessions(monkeypatch):
+def test_new_sessions_that_cure_a_refusal_are_not_counted(monkeypatch):
+    more = scraper_v2.MAX_UNCURED_SESSIONS + 1
+    u = selector(monkeypatch, [answer(403), answer(403), answer(200, SELECT_OK)] * more)
+    for _vehicle in range(more):
+        assert u._select(SLE) == SHOWN
+    assert len(u.sessions_opened) == more and u._uncured_sessions == 0
+
+
+def test_after_new_sessions_that_did_not_cure_a_refusal_the_run_opens_no_more(monkeypatch):
     # A refusal that a new session does not cure is not the session's. Without this every such row threw
     # away the session and its Cloudflare clearance.
-    u = selector(monkeypatch, [answer(419, "Page Expired")] * 5)
-    with pytest.raises(SelectionFailed, match="the select request answered HTTP 419"):
-        u._select(SLE)
-    assert len(u._page.posts) == 3 and u.sessions_opened == [2] and u.picker_asked == []  # never asked whether it is gone
+    tries = 3 * scraper_v2.MAX_UNCURED_SESSIONS + 2
+    u = selector(monkeypatch, [answer(419, "Page Expired")] * tries)
+    for _vehicle in range(scraper_v2.MAX_UNCURED_SESSIONS):
+        with pytest.raises(SelectionFailed, match="the select request answered HTTP 419"):
+            u._select(SLE)
+    assert len(u.sessions_opened) == scraper_v2.MAX_UNCURED_SESSIONS and u.picker_asked == []  # never asked whether it is gone
     with pytest.raises(SelectionFailed, match="HTTP 419"):
         u._select(SLE)
-    assert len(u._page.posts) == 5 and u.sessions_opened == [2]
+    assert len(u._page.posts) == tries and len(u.sessions_opened) == scraper_v2.MAX_UNCURED_SESSIONS
 
 
-def test_a_run_opens_only_so_many_sessions_for_refused_selections(monkeypatch):
-    cured = [answer(403), answer(403), answer(200, SELECT_OK)]
-    u = selector(monkeypatch, cured * scraper_v2.MAX_SELECT_SESSIONS + [answer(403), answer(403)])
-    for _vehicle in range(scraper_v2.MAX_SELECT_SESSIONS):
-        assert u._select(SLE) == SHOWN
-    with pytest.raises(SelectionFailed, match="HTTP 403"):
-        u._select(SLE)
-    assert len(u.sessions_opened) == scraper_v2.MAX_SELECT_SESSIONS
-
-
-def test_a_new_session_that_cannot_be_opened_is_the_sites_trouble(monkeypatch):
+def test_a_new_session_that_cannot_be_opened_is_the_sites_trouble_and_is_not_counted(monkeypatch):
     u = selector(monkeypatch, [answer(403), answer(403)])
 
     def unavailable():
@@ -268,6 +270,7 @@ def test_a_new_session_that_cannot_be_opened_is_the_sites_trouble(monkeypatch):
     u._start_session = unavailable
     with pytest.raises(SiteUnavailableError, match="navigation timed out"):
         u._select(SLE)
+    assert u._uncured_sessions == 0
 
 
 def test_a_refused_selection_past_the_deadline_stops_instead_of_waiting(monkeypatch):
@@ -281,6 +284,9 @@ def test_a_refused_selection_past_the_deadline_stops_instead_of_waiting(monkeypa
     with pytest.raises(DeadlineReached):
         flaky._select(SLE)
     assert flaky.slept == []
+
+
+# ── a new session's first page ────────────────────────────────────────
 
 
 class Request:
@@ -299,54 +305,98 @@ class Context:
     def remove_listener(self, event, handler):
         self.handlers[event].remove(handler)
 
-    def emit(self, event, request):
+    def emit(self, event, subject):
         for handler in list(self.handlers.get(event, [])):
-            handler(request)
+            handler(subject)
 
 
 class Tab:
-    """A tab whose waits deliver the next scripted batch of request events, as Playwright's do."""
+    """A tab whose waits pass the time and deliver the next scripted batch of the context's events, as
+    Playwright's do."""
 
-    def __init__(self, context, script):
-        self.context, self.script, self.waited_ms = context, list(script), 0
+    def __init__(self, context, clock, script):
+        self.context, self.clock, self.script, self.waited_ms = context, clock, list(script), 0
 
     def wait_for_timeout(self, ms):
         self.waited_ms += ms
-        for event, request in (self.script.pop(0) if self.script else ()):
-            self.context.emit(event, request)
+        self.clock[0] += ms / 1000
+        batch = self.script.pop(0) if self.script else ()
+        if isinstance(batch, Exception):
+            raise batch
+        for event, subject in batch:
+            self.context.emit(event, subject)
 
 
-def session(script=()):
+def session(monkeypatch, script=()):
+    clock = [100.0]
+    monkeypatch.setattr(scraper_v2.time, "monotonic", lambda: clock[0])
     u = object.__new__(UpdaterV2)
     u.base_url, u._context = GM, Context()
-    u._page = Tab(u._context, script)
+    u._page = Tab(u._context, clock, script)
     return u
 
 
-def test_a_new_session_waits_until_the_site_has_answered_its_first_pages_requests():
+QUIET_MS = scraper_v2.SESSION_SETTLE_QUIET_S * 1000
+
+
+def test_a_new_session_waits_until_the_site_has_answered_its_first_pages_requests(monkeypatch):
     # Each answer to a request sent without a session cookie sets a new one, and the browser keeps the
     # last: a token fetched before the last answer belongs to a session that is then dropped.
     cart, garage, beacon = Request(GM + "/ajax/cart"), Request(GM + "/ajax/vehicle-picker/get-garage"), \
         Request("https://analytics.example/collect")
-    u = session([[("request", garage)], [("requestfinished", cart)], [], [("requestfailed", garage)]])
-    with u._site_requests() as unanswered:
+    u = session(monkeypatch, [[("request", garage)], [("requestfinished", cart)], [], [("requestfailed", garage)]])
+    with u._site_requests() as seen:
         for request in (cart, beacon):  # asked during the navigation; another host's never counts
             u._context.emit("request", request)
-        assert unanswered == {cart}
-        u._settle(unanswered)
-        assert unanswered == set()
-    quiet_ms = scraper_v2.SESSION_SETTLE_QUIET_S * 1000
-    assert u._page.waited_ms == 4 * 250 + quiet_ms  # until the last answer, then the quiet period
+        assert seen.unanswered == {cart}
+        u._settle(seen)
+        assert seen.unanswered == set()
+    assert u._page.waited_ms == 4 * 250 + QUIET_MS  # until the last answer, then the quiet period
     assert not any(u._context.handlers.values())  # nothing left listening
 
 
-def test_a_first_page_that_never_goes_quiet_does_not_hold_the_session_for_ever(capsys):
-    u = session()
-    with u._site_requests() as unanswered:
+def test_a_first_page_answered_long_ago_is_not_waited_for(monkeypatch):
+    u = session(monkeypatch)
+    with u._site_requests() as seen:
+        cart = Request(GM + "/ajax/cart")
+        u._context.emit("request", cart)
+        u._context.emit("requestfinished", cart)
+        u._page.clock[0] += 1.5  # the navigation's own wait after the page's load
+        u._settle(seen)
+    assert u._page.waited_ms == 0
+
+
+def test_a_request_asked_and_answered_between_two_looks_still_restarts_the_quiet_period(monkeypatch):
+    late = Request(GM + "/ajax/consent/buyer-region")
+    u = session(monkeypatch, [[], [("request", late), ("requestfinished", late)]])
+    with u._site_requests() as seen:
+        u._settle(seen)
+    assert u._page.waited_ms == 2 * 250 + QUIET_MS
+
+
+def test_a_first_page_that_never_goes_quiet_does_not_hold_the_session_for_ever(monkeypatch, capsys):
+    u = session(monkeypatch)
+    with u._site_requests() as seen:
         u._context.emit("request", Request(GM + "/ajax/long-poll"))
-        u._settle(unanswered)
+        u._settle(seen)
     assert u._page.waited_ms == scraper_v2.SESSION_SETTLE_MAX_S * 1000
-    assert "1 request(s) of the session's first page still unanswered" in capsys.readouterr().out
+    assert "still making requests after 20s (1 unanswered)" in capsys.readouterr().out
+
+
+def test_a_replaced_tab_takes_its_unanswered_requests_with_it(monkeypatch):
+    u = session(monkeypatch, [[("page", object())]])
+    with u._site_requests() as seen:
+        u._context.emit("request", Request(GM + "/ajax/cart"))  # the crashed tab's: never answered
+        u._settle(seen)
+    assert u._page.waited_ms == QUIET_MS  # the quiet period since that request, and no longer
+
+
+def test_a_tab_that_crashes_while_the_first_page_is_awaited_is_a_crashed_tab(monkeypatch):
+    u = session(monkeypatch, [PlaywrightError("Page.wait_for_timeout: Target crashed")])
+    with pytest.raises(PageCrashed), u._site_requests() as seen:
+        u._context.emit("request", Request(GM + "/ajax/cart"))
+        u._settle(seen)
+    assert not any(u._context.handlers.values())
 
 
 def test_a_row_without_a_trim_or_engine_fails_and_is_never_called_gone(monkeypatch):

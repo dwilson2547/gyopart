@@ -312,15 +312,15 @@ has selected, or of every trim and engine of the model when it has selected none
   for as long as the page held it; over four sites it was refused in 10 of 40 fresh sessions. A made-up
   token gets the same 403 (✅ GM).
 - **A session is used only once its first page has been answered.** `_open_session` waits until none of
-  the first page's requests to the site is unanswered for `SESSION_SETTLE_QUIET_S`, so the cookie is the
-  one the session keeps before a token is asked for (✅ 2026-12-29, 35 fresh sessions over all 23 sites:
+  the first page's requests to the site is unanswered and none was asked or answered for
+  `SESSION_SETTLE_QUIET_S`, so the cookie is the one the session keeps before a token is asked for (✅ 2026-12-29, 35 fresh sessions over all 23 sites:
   29 were set two or three session cookies during the first page, none changed after the wait, and every
   selection went through at the first try; the first page was already answered in 34, and took 3 s more
   once, on Mercedes).
 - **A refusal** (401, 403 or 419 from the token or the select request) gets a new token after
-  `REFUSED_WAIT_S`, then a new session, then fails the vehicle. A run opens at most `MAX_SELECT_SESSIONS`
-  sessions for this, and none once a new one did not cure it (✅ the path run live on GM with two made-up
-  tokens: 403, 403, new session, selected). ⚠ Of 65 fresh sessions selecting with a fetched token, before
+  `REFUSED_WAIT_S`, then a new session, then fails the vehicle. A new session that cures the refusal is
+  not counted; after `MAX_UNCURED_SESSIONS` that did not, the run opens no more for this (✅ the path run
+  live on GM with two made-up tokens: 403, 403, new session, selected). ⚠ Of 65 fresh sessions selecting with a fetched token, before
   the wait above existed, one (Volvo) refused two in a row. Not explained: the same cause in a slow
   session is a hypothesis, and that session was not recorded with its cookies.
 - ❌ Wrong until 2026-12-29: "Volvo, BMW, Mercedes and Subaru refuse the selection until the session has
