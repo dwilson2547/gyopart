@@ -5,8 +5,8 @@ Status (2026-10-11): **built and live in prod** for 16 manufacturer sites under 
 
 **2026-12-28:** the storefront took a vehicle's trim and engine out of its URL and into the session, which
 stopped every site (issue `docs/issues/2026_12_28_parts_direct_vehicle_moved_into_session.md` at the gyopart
-root). §3.3, §3.4 and §3.6 describe the crawl as rebuilt for that. ⬜ On `dev` only (live-checked from a
-local browser on nine sites); not deployed.
+root). §3.3, §3.4 and §3.6 describe the crawl as rebuilt for that. ⬜ On `dev` only: checked live from a
+local browser on all 21 prod sites and the two dev-only ones, and run in the dev cluster. Prod is unchanged.
 
 **Goal (user, 2026-10-11):** stop maintaining `parts_interchange` through static datasets and bulk
 loads. The update scraper creates and updates database rows as it scrapes, keeps every manufacturer
@@ -301,17 +301,32 @@ has selected, or of every trim and engine of the model when it has selected none
 - **Select.** The crawl posts the row's year, make, model, trim and engine to `/ajax/vehicle-picker/select`
   from inside the page, as the site's own picker does. Only a JSON answer that names that same vehicle
   counts as a selection; a trim the site doesn't have answers HTTP 200 with an HTML page.
-- **Token.** The select needs a CSRF token, fetched for each selection from `/ajax/csrf/token`, which is
-  where the site's own script gets its token (`lib/csrf/token-fetcher.js`). Not from the page: pages come
-  from the edge cache with an empty `<meta name="csrf-token">` that the page's script fills in, and the
-  token a page held was refused (HTTP 403, empty body) in 8 of 32 fresh sessions and stayed refused for the
-  session, while a fetched one was refused in 1 of 34 and accepted in both sessions where the page's had
-  just been refused (✅ 2026-12-29: Volvo, Ford, Hyundai, Kia, from a local browser). A refusal gets a new
-  token, then a new session, then fails the vehicle (⚠ the cause of the one refusal with fetched tokens is
-  unknown). ❌ Wrong until 2026-12-29: "Volvo, BMW, Mercedes and Subaru refuse the selection until the
-  session has navigated to the makes endpoint". That was one pass without the navigation and one with; the
-  refusals were the page's token, and Volvo accepted 3 of 5 sessions without the navigation and stayed
-  refused after it in the other 2. The crawl no longer makes it. The picker's lists
+- **Token.** The select needs a CSRF token, and a token is good only with the session cookie it was issued
+  under. It is fetched for each selection from `/ajax/csrf/token`, where the site's own script gets its
+  token (`lib/csrf/token-fetcher.js`). Not read from the page: pages come from the edge cache with an
+  empty `<meta name="csrf-token">` that the page's script fills in, and in a new session that script's
+  request is one of several made at once, none with a session cookie yet. The site answers each with a
+  different cookie and the browser keeps the last (✅ 2026-12-29: 2 or 3 cookies in each of 8 fresh Volvo
+  sessions; GM, BMW and Ford the same, Acura and Audi set one). The page's token was refused (HTTP 403,
+  empty body) in exactly the 2 of those 8 sessions where the token answer's cookie was not the one kept,
+  for as long as the page held it; over four sites it was refused in 10 of 40 fresh sessions. A made-up
+  token gets the same 403 (✅ GM).
+- **A session is used only once its first page has been answered.** `_open_session` waits until none of
+  the first page's requests to the site is unanswered for `SESSION_SETTLE_QUIET_S`, so the cookie is the
+  one the session keeps before a token is asked for (✅ 2026-12-29, 35 fresh sessions over all 23 sites:
+  29 were set two or three session cookies during the first page, none changed after the wait, and every
+  selection went through at the first try; the first page was already answered in 34, and took 3 s more
+  once, on Mercedes).
+- **A refusal** (401, 403 or 419 from the token or the select request) gets a new token after
+  `REFUSED_WAIT_S`, then a new session, then fails the vehicle. A run opens at most `MAX_SELECT_SESSIONS`
+  sessions for this, and none once a new one did not cure it (✅ the path run live on GM with two made-up
+  tokens: 403, 403, new session, selected). ⚠ Of 65 fresh sessions selecting with a fetched token, before
+  the wait above existed, one (Volvo) refused two in a row. Not explained: the same cause in a slow
+  session is a hypothesis, and that session was not recorded with its cookies.
+- ❌ Wrong until 2026-12-29: "Volvo, BMW, Mercedes and Subaru refuse the selection until the session has
+  navigated to the makes endpoint". That was one pass without the navigation and one with; the refusals
+  were the page's token, and Volvo accepted 3 of 5 sessions without the navigation and stayed refused
+  after it in the other 2. The crawl no longer makes it. The picker's lists
   (`/ajax/vehicle-picker/next`) take no token (✅ Volvo: the same answer with none and with a bogus one).
 - **Check every page.** A vehicle's pages carry a tile naming the selected vehicle
   (`p.selected-vehicle-name` + `p.selected-vehicle-detail`), the same names the select answer gives. A page

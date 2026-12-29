@@ -16,6 +16,7 @@ run that ends with such vehicles still unexplained checks the site before it rep
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import mimetypes
 import os
@@ -99,6 +100,20 @@ MAX_FAILED_FETCHES_IN_ROW = 5
 # after SESSION_START_WAIT_S before calling the site unavailable.
 SESSION_START_ATTEMPTS = 3
 SESSION_START_WAIT_S = 60
+# A new session's first page makes its start-up requests at once, none of them with a session cookie yet,
+# and the site answers each with a different one: the browser keeps whichever answer lands last (seen in
+# 8 of 8 fresh Volvo sessions, 2026-12-29). What the site issued under a cookie that lost is refused from
+# then on: the page's own CSRF token was, in the 2 of those 8 sessions where its answer's cookie lost.
+# So a session is used only once the site has answered every request of its first page: none unanswered
+# for SESSION_SETTLE_QUIET_S, waiting no longer than SESSION_SETTLE_MAX_S.
+SESSION_SETTLE_QUIET_S = 1.0
+SESSION_SETTLE_MAX_S = 20
+# A refused token or select request: this storefront answers 403 with an empty body (Laravel answers a
+# lapsed token 419). REFUSED_WAIT_S, then once more with a new token; then a new session, of which a run
+# opens MAX_SELECT_SESSIONS for this, and none once one did not cure it.
+REFUSED = (401, 403, 419)
+REFUSED_WAIT_S = 5
+MAX_SELECT_SESSIONS = 2
 
 
 # The image CDNs are Cloudflare in front of these origins, which serve the same files (byte-identical,
@@ -441,6 +456,7 @@ class UpdaterV2:
         self.recheck_years = recheck_years
         self.recent_from_year: Optional[int] = None  # set by run(): first model year rechecked
         self._site_checks = 0
+        self._select_sessions_left = MAX_SELECT_SESSIONS
         self.stats = RunStats()
 
         self.web_cache = WebCacheClient(os.environ["WEBCACHE_URL"])
@@ -535,8 +551,44 @@ class UpdaterV2:
         self._context = self._browser.new_context(viewport=None, locale="en-US")
         self._page = None
         self._new_page()
-        # Homepage first: clears Cloudflare once for the whole session.
-        self._navigate(self.base_url)
+        with self._site_requests() as unanswered:
+            self._navigate(self.base_url)  # homepage first: clears Cloudflare once for the whole session
+            self._settle(unanswered)
+
+    @contextlib.contextmanager
+    def _site_requests(self):
+        """The session's requests to the site that have no answer yet: a set, kept current while inside.
+        Only the site's own: its pages' other traffic may never go quiet (_navigate_once)."""
+        site, unanswered = urlparse(self.base_url).netloc, set()
+
+        def asked(request):
+            if urlparse(request.url).netloc == site:
+                unanswered.add(request)
+
+        def answered(request):  # a function of ours: Playwright sets an attribute on its handlers
+            unanswered.discard(request)
+        events = (("request", asked), ("requestfinished", answered), ("requestfailed", answered))
+        for event, handler in events:
+            self._context.on(event, handler)
+        try:
+            yield unanswered
+        finally:
+            for event, handler in events:
+                self._context.remove_listener(event, handler)
+
+    def _settle(self, unanswered: set) -> None:
+        """Wait until the site has answered every request of a new session's first page, so that the
+        session cookie is the one the session keeps (SESSION_SETTLE_QUIET_S: why)."""
+        step_s = 0.25
+        quiet = waited = 0.0
+        while quiet < SESSION_SETTLE_QUIET_S and waited < SESSION_SETTLE_MAX_S:
+            busy = bool(unanswered)
+            self._page.wait_for_timeout(step_s * 1000)  # Playwright delivers the request events meanwhile
+            waited += step_s
+            quiet = 0.0 if busy or unanswered else quiet + step_s
+        if quiet < SESSION_SETTLE_QUIET_S:
+            print(f"  {len(unanswered)} request(s) of the session's first page still unanswered after "
+                  f"{SESSION_SETTLE_MAX_S}s; going on", flush=True)
 
     def _new_page(self) -> None:
         """Replace the tab, keeping the context (and its cookies). Closing a crashed tab may fail."""
@@ -714,17 +766,23 @@ class UpdaterV2:
             if not waits:
                 raise SiteUnavailableError(f"{what} answered HTTP {status}: {_said(body)!r}")
             wait = waits.pop(0)
+            self._check_deadline()
             print(f"  {what} answered {status}; retrying in {wait}s", flush=True)
             time.sleep(wait)
 
-    def _csrf_token(self) -> str:
-        """A CSRF token for the select request, from the site's token endpoint (storefront.TOKEN_JS: why
-        not the page's)."""
-        status, body = self._ajax("the token request", storefront.TOKEN_JS, storefront.TOKEN_PATH)
+    def _select_once(self, form: dict) -> tuple[str, int, str]:
+        """One try at a selection: a CSRF token from the site's token endpoint (storefront.TOKEN_JS: why
+        not the page's), then the select request with it. Which of the two answered, its status and body:
+        the select request, unless the token request was refused."""
+        what = "the token request"
+        status, body = self._ajax(what, storefront.TOKEN_JS, storefront.TOKEN_PATH)
+        if status in REFUSED:
+            return what, status, body
         token = storefront.token(body) if status == 200 else None
         if not token:
             raise UnrecognisedPage(f"the site's token endpoint answered HTTP {status}: {_said(body)!r}")
-        return token
+        what = "the select request"
+        return (what, *self._ajax(what, storefront.SELECT_JS, [storefront.SELECT_PATH, form, token]))
 
     def _makes(self) -> str:
         """The site's makes list (JSON), where discovery starts: a top-level navigation to the makes
@@ -744,26 +802,32 @@ class UpdaterV2:
         Raises VehicleGone when the site's picker no longer offers the trim and engine, SelectionFailed
         when it does but the site would not select them, SiteUnavailableError when the token or select
         request is answered by a challenge or maintenance page, a server error or nothing, and that
-        doesn't clear."""
+        doesn't clear, or when a new session can't be opened."""
         if not (t.trim and t.engine):  # nothing to select with, and no reason to call the vehicle gone
             raise SelectionFailed("the queue row has no trim or engine")
         form = storefront.select_form(t.year, t.make, t.model, t.trim, t.engine)
-        # A refusal (403 with an empty body; Laravel answers a lapsed token 419) gets a new token, then a
-        # new session. With a fetched token 1 fresh session in 34 was refused, with two tokens in a row
-        # (Volvo, 2026-12-29; ⚠ cause unknown); with the page's token 8 in 32 were, and stayed refused.
-        for attempt in range(3):
-            status, body = self._ajax("vehicle selection", storefront.SELECT_JS,
-                                      [storefront.SELECT_PATH, form, self._csrf_token()])
-            if status not in (401, 403, 419):
-                break
-            if attempt == 1:
-                print(f"  vehicle selection answered {status} twice; opening a new session", flush=True)
-                self._open_session()
+        # A token is good only with the session cookie it was issued under, and a session's cookie can
+        # still change while its first page's requests are being answered (SESSION_SETTLE_QUIET_S). So a
+        # refusal gets a new token a moment later, and after that a new session (REFUSED).
+        what, status, body = self._select_once(form)
+        if status in REFUSED:
+            print(f"  {what} answered {status}; once more with a new token in {REFUSED_WAIT_S}s", flush=True)
+            self._check_deadline()
+            time.sleep(REFUSED_WAIT_S)
+            what, status, body = self._select_once(form)
+        if status in REFUSED and self._select_sessions_left:
+            print(f"  {what} answered {status} again; once more in a new session", flush=True)
+            self._check_deadline()
+            self._select_sessions_left -= 1
+            self._start_session()
+            what, status, body = self._select_once(form)
+            if status in REFUSED:
+                self._select_sessions_left = 0  # not the session's, then: no more of them this run
         shown = storefront.selected(body, t.year, t.make, t.model, t.trim, t.engine) if status == 200 else None
         if shown:
             return shown
         if status != 200:
-            raise SelectionFailed(f"selecting the vehicle answered HTTP {status}: {_said(body)!r}")
+            raise SelectionFailed(f"{what} answered HTTP {status}: {_said(body)!r}")
         if not self._listed(t):
             raise VehicleGone("the site's vehicle picker no longer lists this trim and engine")
         raise SelectionFailed(f"the picker lists the vehicle but selecting it answered {_said(body)!r}")
@@ -1081,6 +1145,9 @@ class UpdaterV2:
             return RunStopped(65, f"site check: site moved: {ex}")
         except RunStopped as ex:
             return ex
+        except DeadlineReached:  # nothing learned, and no time to learn it: the run ends on its deadline
+            print("  site check cut short by the deadline", flush=True)
+            return None
         except Exception as ex:  # noqa: BLE001 — can't tell: stop as transient, as before the check existed
             return RunStopped(75, f"site check failed: {type(ex).__name__}: {str(ex)[:200]}")
         if problems[-1] is not None:

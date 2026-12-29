@@ -20,13 +20,17 @@ MAKES_PATH = "/ajax/vehicle-picker/makes/all"
 SELECT_PATH = "/ajax/vehicle-picker/select"
 TOKEN_PATH = "/ajax/csrf/token"
 
-# The select request needs a CSRF token, and the page is not where to read one. Pages come from the
-# site's edge cache with an empty <meta name="csrf-token">, which the page's script fills in from
-# TOKEN_PATH, keeping its token for five minutes. The token a page held was refused (HTTP 403, empty
-# body) in 8 of 32 fresh sessions on 2026-12-29 (Volvo, Ford, Hyundai, Kia), and stayed refused for the
-# session; one fetched from TOKEN_PATH was refused in 1 of 34, and accepted in both sessions where the
-# page's had just been refused. So the token is fetched for each selection, as the site's script fetches its own
-# (lib/csrf/token-fetcher.js: GET, no-store, Accept JSON; the answer is {"token", "session_scope"}).
+# The select request needs a CSRF token, and a token is good only with the session cookie it was issued
+# under. The page is not where to read one. Pages come from the site's edge cache with an empty
+# <meta name="csrf-token">, which the page's script fills in from TOKEN_PATH (lib/csrf/token-fetcher.js:
+# GET, no-store, Accept JSON; the answer is {"token", "session_scope"}) and keeps for five minutes. In a
+# new session that request is one of several the page makes at once, none with a session cookie yet; the
+# site answers each with a different cookie and the browser keeps the last (scraper_v2:
+# SESSION_SETTLE_QUIET_S). Measured 2026-12-29 over 8 fresh Volvo sessions: the page's token was refused
+# (HTTP 403, empty body) in exactly the 2 where the token answer's cookie was not the one kept, for as
+# long as the page held it, and tokens fetched afterwards were accepted in all 8. Over four sites the
+# page's token was refused in 10 of 40 fresh sessions. So a token is fetched for each selection, once
+# the session's first page has been answered. A made-up token is answered the same 403 (GM).
 # The picker's lists (GET /ajax/vehicle-picker/next) take no token: Volvo answered the same with none
 # and with a bogus one, 2026-12-29.
 TOKEN_JS = """async (path) => {

@@ -598,10 +598,17 @@ def test_site_check_says_so_when_no_page_of_the_reference_vehicle_could_be_read(
 
 
 def test_site_check_with_the_select_request_down_is_an_outage_not_a_changed_site(monkeypatch):
-    down = SiteUnavailableError("vehicle selection answered HTTP 502: ''")
+    down = SiteUnavailableError("the select request answered HTTP 502: ''")
     u = checker(monkeypatch, TAHOE, {TAHOE_CATS[0]: down})  # raised by selecting again for that page
     stop = u._site_check(Conn(), 1, 99, 65)
     assert stop.exit_code == 75 and "HTTP 502" in stop.reason
+
+
+def test_site_check_cut_short_by_the_deadline_decides_nothing(monkeypatch):
+    def out_of_time(_t):
+        raise DeadlineReached()
+    u = checker(monkeypatch, TAHOE, select=out_of_time)
+    assert u._site_check(Conn(), 1, 99, 65) is None  # the run's loop ends it on the deadline
 
 
 def test_site_check_fails_when_the_reference_vehicles_parts_page_leads_elsewhere(monkeypatch):
