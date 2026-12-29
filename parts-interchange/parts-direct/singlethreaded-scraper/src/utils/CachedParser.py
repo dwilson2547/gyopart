@@ -6,6 +6,25 @@ from bs4.element import Tag
 from utils.Constants import PageType
 from utils.Exceptions import Browser403Error, Browser429Error, InternetDownError, SiteUnavailableError
 
+# Google's ad script (AdSense "ad intents") rewrites the rendered page, and pages are stored as rendered.
+# It turns words of the page's own text into links (a.google-anno: an icon, a no-break space, and the word
+# in span.google-anno-t) and hangs chips and panels with text of its own next to them (.google-anno-sc,
+# .google-anno-sa…, all marked .google-anno-skip): "Ford Parts Online" after "2024 Ford Maverick". Ford,
+# 2026-12-29: a chip inside the "My Garage" tile made pages read as another vehicle's.
+AD_LINK, AD_WORD, AD_ADDED = "google-anno", "google-anno-t", "google-anno-s"
+
+
+def without_ad_annotations(soup):
+    """soup with its text as the site wrote it: what Google's ad script added is removed, and each word it
+    turned into a link is plain text again. Changes soup in place and returns it."""
+    for added in soup.find_all(class_=lambda name: bool(name) and name.startswith(AD_ADDED)):
+        if not added.decomposed:  # inside one already removed
+            added.decompose()
+    for link in soup.find_all("a", class_=AD_LINK):
+        link.replace_with("".join(word.get_text() for word in link.find_all(class_=AD_WORD)))
+    soup.smooth()  # the words back in the text they were cut out of
+    return soup
+
 
 class CachedParser:
 
@@ -137,7 +156,7 @@ class DiagramPageParser(CachedPageParser):
         }
         part_list = {}
 
-        soup = bs(page_text, 'html.parser')
+        soup = without_ad_annotations(bs(page_text, 'html.parser'))
 
         # Get category name
         sub_cat_link = soup.select_one(self.PART_CATEGORY_SELECTOR)
