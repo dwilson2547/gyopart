@@ -1,6 +1,7 @@
 """A VPN exit rotation (proxy unreachable for 30 s - 1 min) is waited out, not a stopped run."""
 import os
 import sys
+from datetime import datetime
 
 import pytest
 
@@ -80,6 +81,7 @@ def session_updater(fail_first):
     u = object.__new__(UpdaterV2)
     u.parser = FakeParser()
     u._content = lambda: "<html></html>"
+    u.deadline = None
     u.opened = 0
 
     def open_session():
@@ -101,3 +103,25 @@ def test_session_start_gives_up_after_its_attempts():
     with pytest.raises(SiteUnavailableError):
         u._start_session()
     assert u.opened == scraper_v2.SESSION_START_ATTEMPTS
+
+
+def test_session_start_retries_a_tab_that_crashed_on_the_first_page():
+    u = session_updater(fail_first=0)
+    opened = []
+
+    def open_session():
+        opened.append(1)
+        if len(opened) == 1:
+            raise scraper_v2.PageCrashed("Target crashed")
+    u._open_session = open_session
+    u._start_session()
+    assert len(opened) == 2
+
+
+def test_session_start_past_the_deadline_stops_instead_of_waiting_for_another_try():
+    # A session is also opened mid-run, for a selection the site keeps refusing.
+    u = session_updater(fail_first=99)
+    u.deadline = datetime(2000, 1, 1)
+    with pytest.raises(scraper_v2.DeadlineReached):
+        u._start_session()
+    assert u.opened == 1

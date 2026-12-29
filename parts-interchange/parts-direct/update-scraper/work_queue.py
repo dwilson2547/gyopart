@@ -9,8 +9,11 @@ Claim order for one manufacturer:
   4. done / no_catalog last scraped more than `refresh_after_days` ago (NULL = unknown = oldest);
      refresh_after_days=None turns refresh off (off for every site since 2026-12-10: fill the dataset,
      don't re-scrape what we have)
-`gone` rows (the site no longer serves the vehicle at that URL) are never claimed; discovery listing the
+`gone` rows (the site's picker no longer lists the vehicle) are never claimed; discovery listing the
 same vehicle again puts it back to pending (upsert_discovered).
+A vehicle is addressed by its year, make, model, trim and engine (storefront.py); page_url is its model
+year's page on the site, kept for the car row and for reading the queue, not for scraping. A row without a
+trim or engine can't be selected on the site and is never claimed (none in prod or dev, 2026-12-29).
 A claim leases the row (next_attempt_at = now + LEASE) under FOR UPDATE SKIP LOCKED, so concurrent runs
 for the same manufacturer never take the same vehicle, and no transaction stays open during a crawl.
 """
@@ -41,7 +44,7 @@ _RECHECK = f"""(%(recheck)s
 
 # Claimable now: not leased by another run, and pending, failed past its backoff, due a recheck, or (refresh
 # on) stale. claim_next and queue_counts share it, so "anything due?" and "what's next?" never disagree.
-_DUE = f"""st.page_url IS NOT NULL
+_DUE = f"""st.trim <> '' AND st.engine <> ''
     AND (st.next_attempt_at IS NULL OR st.next_attempt_at <= now() AT TIME ZONE 'utc')
     AND (st.status IN ('pending', 'failed')
          OR {_RECHECK}
@@ -82,7 +85,7 @@ def claim_next(cur, mfr_id: int, refresh_after_days: Optional[int], lease: timed
             LIMIT 1
             FOR UPDATE SKIP LOCKED
         )
-        RETURNING id, manufacturer_id, year, make, model, trim, engine, page_url
+        RETURNING id, manufacturer_id, year, make, model, trim, engine, page_url, status
         """,
         {**_params(mfr_id, refresh_after_days, recheck_days, recheck_years), "lease": lease},
     )
@@ -129,8 +132,7 @@ def mark_no_catalog(cur, target_id: int) -> None:
 
 
 def mark_gone(cur, target_id: int, reason: str) -> None:
-    """The site no longer serves this vehicle at its URL: the page is gone, or leads to its model's page,
-    another vehicle's page or elsewhere on the site (stale slugs after a rename, Volvo 2023 / Mercedes /
+    """The site's picker no longer lists this vehicle (stale slugs after a rename, Volvo 2023 / Mercedes /
     Subaru). Never claimed again; until 2026-12-10 these were `failed` and came back every 7 days, back to
     back, until a streak of them stopped the run. Discovery listing the vehicle again reopens it."""
     cur.execute(
@@ -141,23 +143,25 @@ def mark_gone(cur, target_id: int, reason: str) -> None:
 
 
 def reopen(cur, target_ids: list[int]) -> None:
-    """Put rows back to pending: the ones a run recorded as gone or empty before a site check showed the
-    site itself had changed, so they weren't the rows' fault."""
+    """Put rows back to pending: the ones a run recorded as failed, gone or empty before a site check
+    showed the site itself had changed, so they weren't the rows' fault. Claimable at once: a failed
+    row's backoff goes too."""
     if target_ids:
         cur.execute("UPDATE scrape_target SET status = 'pending', next_attempt_at = NULL WHERE id = ANY(%s)",
                     (list(target_ids),))
 
 
-def reference_vehicles(cur, mfr_id: int, exclude_id: int, limit: int = 3) -> list[str]:
-    """Pages of the most recently scraped vehicles that have parts (not exclude_id), one per model: what a
-    site check reads to tell a changed site from bad rows. More than one, so that a single renamed
-    reference doesn't read as a changed site."""
+def reference_vehicles(cur, mfr_id: int, exclude_id: int, limit: int = 3) -> list[Target]:
+    """The most recently scraped vehicles that have parts (not exclude_id), one per model: what a site
+    check reads to tell a changed site from bad rows. More than one, so that a single renamed reference
+    doesn't read as a changed site."""
     cur.execute(
         """
-        SELECT page_url FROM (
-            SELECT DISTINCT ON (st.model) st.page_url, st.last_scraped_at, st.id
+        SELECT id, manufacturer_id, year, make, model, trim, engine, page_url FROM (
+            SELECT DISTINCT ON (st.model) st.*
             FROM scrape_target st
-            WHERE st.manufacturer_id = %s AND st.status = 'done' AND st.id <> %s AND st.page_url IS NOT NULL
+            WHERE st.manufacturer_id = %s AND st.status = 'done' AND st.id <> %s
+              AND st.trim <> '' AND st.engine <> ''
               AND st.car_id IS NOT NULL AND EXISTS (SELECT 1 FROM car_parts cp WHERE cp.car_id = st.car_id)
             ORDER BY st.model, st.last_scraped_at DESC NULLS LAST, st.id DESC
         ) latest_per_model
@@ -166,7 +170,7 @@ def reference_vehicles(cur, mfr_id: int, exclude_id: int, limit: int = 3) -> lis
         """,
         (mfr_id, exclude_id, limit),
     )
-    return [row[0] for row in cur.fetchall()]
+    return [Target(*row) for row in cur.fetchall()]
 
 
 def mark_failed(cur, target_id: int, error: str) -> None:
@@ -183,7 +187,7 @@ def mark_failed(cur, target_id: int, error: str) -> None:
 def upsert_discovered(cur, mfr_id: int, year: str, make: str, model: str, trim: Optional[str],
                       engine: Optional[str], page_url: str) -> bool:
     """Queue a vehicle found by discovery. True if new. Known vehicles get their URL refreshed, and a
-    `gone` one is pending again: the site lists it, so its page should be back."""
+    `gone` one is pending again: the site lists it, so it can be selected."""
     cur.execute(
         """
         INSERT INTO scrape_target (manufacturer_id, year, make, model, trim, engine, page_url, status,

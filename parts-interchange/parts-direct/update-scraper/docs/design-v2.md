@@ -3,6 +3,11 @@
 Status (2026-10-11): **built and live in prod** for 16 manufacturer sites under scrape-job-manager
 (§0). Design items still ⬜ are noted where they remain; facts are ✅ with where they were observed.
 
+**2026-12-28:** the storefront took a vehicle's trim and engine out of its URL and into the session, which
+stopped every site (issue `docs/issues/2026_12_28_parts_direct_vehicle_moved_into_session.md` at the gyopart
+root). §3.3, §3.4 and §3.6 describe the crawl as rebuilt for that. ⬜ On `dev` only: checked live from a
+local browser on all 21 prod sites and the two dev-only ones, and run in the dev cluster. Prod is unchanged.
+
 **Goal (user, 2026-10-11):** stop maintaining `parts_interchange` through static datasets and bulk
 loads. The update scraper creates and updates database rows as it scrapes, keeps every manufacturer
 current, and fills the gaps the 2024 scrape left (first: 3,492 Mopar vehicles, see
@@ -127,7 +132,7 @@ vehicle can be known before it has data:
 |---|---|
 | `id`, `manufacturer_id` | |
 | `year`, `make`, `model`, `trim`, `engine` | the site's select values (what the picker returned) |
-| `page_url` | where to scrape it on the current site |
+| `page_url` | the model year's page on the current site, kept for the car row. Until 2026-12-28 the vehicle's own URL; the vehicle is now addressed by the five values above (§3.6) |
 | `status` | `pending` · `done` · `no_catalog` · `failed` · `gone` (since 2026-12-10, §3.6) |
 | `car_id` → `car.id` | set once a car row exists |
 | `last_scraped_at`, `attempts`, `last_error` | |
@@ -157,15 +162,17 @@ One run = one browser session working the queue until a time budget is spent:
    the vehicle list rarely changes): run the
    tree builder for `years_to_refresh` recent years and insert unknown vehicles as `pending`.
 3. **Claim targets** in order: `pending`, then `failed` with backoff, then **recheck**, then `done` older
-   than `refresh_after` (180 days) when refresh is on. ✅ Refresh is off for every site since 2026-12-10
+   than `refresh_after` (180 days) when refresh is on. A row without a trim or engine can't be selected
+   on the site and is never claimed (✅ none in prod's 55,717 rows or dev's 50,523, 2026-12-29). ✅ Refresh is off for every site since 2026-12-10
    (user: fill the dataset, don't re-scrape what's stored); Mopar was the last with it on. Recheck runs
    with refresh off too: the site's newest two model years fill in over months (user, 2026-12-10), so
    their empty vehicles (`no_catalog`, or `done` with no parts) are claimed again once their last scrape
    is older than `recheck_days` (30, chosen when built; ScrapeJob params `recheck_days`, `recheck_years`),
    and their vehicle and category pages are read again from the site rather than from webcache once
    older than that. `gone` rows are never claimed.
-4. **Scrape one vehicle** with the existing per-car crawl (categories → diagrams → parts, through
-   webcache/imgcache), collecting everything in memory. **A part's page is read at most once:** part
+4. **Scrape one vehicle**: select it in the session (§3.6), then the per-car crawl (categories → diagrams
+   → parts, through webcache/imgcache), collecting everything in memory. Every category page must name
+   the selected vehicle before it is parsed or cached. **A part's page is read at most once:** part
    numbers this manufacturer already has with a title are linked without reading their page, matched on
    (manufacturer, part number) — never on the URL, which changes when a site renames a part or moves
    domain (2026-12-10, issue `docs/issues/2026_12_10_parts_direct_part_pages_reread_url_matching.md`).
@@ -201,12 +208,17 @@ written to webcache, and a webcache hit that fails validation is deleted (alread
 | the same at session start, or the VPN down | stop the run | 75 (65 blocked / moved) |
 | one page times out, answers 5xx or a `net::ERR_*` (since 2026-12-10) | retry after 30 s and 2 min, then skip it: a part is recorded `skipped`, a category/vehicle page fails that vehicle; continue | — |
 | 5 pages in a row still failing that way | as a challenge on one vehicle: site check | 75 |
-| a category page answers 404 / "Page Not Found" (a dead link the site lists) | skip that category; more than 10% of a vehicle's categories dead fails the vehicle (2026-12-10) | — |
-| one vehicle's page fails to parse; a vehicle page without a category list; every category page of a vehicle unreadable (no category name) | target `failed` + `last_error`; continue | — |
-| a vehicle's page is gone or leads to another vehicle page (§3.6) | target `gone`; continue | — |
-| a vehicle's URL leads off the vehicle pages (homepage, login, region page) | target `failed` (retried with backoff: a hiccup, not a dropped vehicle) | — |
-| a real page with no categories, the sidebar still there (accessories only) | target `no_catalog`; continue | — |
+| a category page answers 404 / "Page Not Found", or leads to another page with the vehicle selected (a dead link the site lists) | skip that category; more than 10% of a vehicle's categories dead fails the vehicle (2026-12-10) | — |
+| one vehicle's page fails to parse; a parts page with neither categories nor the category sidebar; every category page of a vehicle unreadable (no category name) | target `failed` + `last_error`; continue | — |
+| the site's picker no longer lists the vehicle's trim and engine (§3.6) | target `gone`; continue | — |
+| the picker lists the vehicle but the site won't select it; its parts page leads elsewhere; a page still names another vehicle, or none, after selecting it again (§3.6) | target `failed` (retried with backoff: a hiccup, not a dropped vehicle) | — |
+| the selection request answers a challenge page, a server error or nothing at all, and again 30 s and 2 min later (since 2026-12-29) | the site's trouble, as on one vehicle's pages: site check | 75 |
+| the parts page has the category sidebar but no part categories, or leads to the model's aftermarket categories (`?brandType=aftermarket`) | target `no_catalog`; continue | — |
 | streaks since the last vehicle written with parts: 5 failed, 25 gone, 10 empty (`no_catalog` or written without parts) | site check: reads normally → continue, that streak's limit doubles; it doesn't → stop | 65 (75 if the site is unavailable) |
+| the run ends (queue empty or vehicle limit) with such a streak still open, however short (since 2026-12-28). Not at the deadline: no time is left for requests, and the Job is killed soon after | site check: reads normally → exit 0; it doesn't → stop | 65 (75 if the site is unavailable) |
+| the run ends, however it ends, with 3 or more vehicles failed for the first time and none written with parts (since 2026-12-29). A `failed` row failing again doesn't count | stop; the rows stay `failed` (first backoff 6 h) | 65 |
+| the deadline is reached during a site check (since 2026-12-29) | nothing was learned: the vehicle that caused the check is handed back, the gone and empty rows it was checking go back to `pending` (failed rows keep their backoff), and the run ends on its deadline | 0 |
+| a selection the site refuses (401, 403, 419) twice, and again in a new session (since 2026-12-29) | target `failed` (the picker is not asked: a refusal says nothing about the vehicle) | — |
 | `SCRAPE_DEADLINE` reached / queue empty | normal stop | 0 |
 
 This is the rule the 2024 scrape lacked: an outage page cost seconds and a real vehicle hours, so the
@@ -214,17 +226,42 @@ scraper "finished" 3,277 vehicles in under five hours during one maintenance win
 
 **Site check (2026-12-10).** Is it the site, or the rows? Before a stop caused by one vehicle or a streak,
 the run reads the homepage and up to three recently scraped vehicles with parts (latest per model), live
-(never from webcache): a vehicle page must stay put and list categories, and one of its first three
-category pages must list parts. The homepage and any one of those vehicles fine: the trouble is in the
-rows (one renamed reference vehicle must not read as a changed site). Otherwise the run stops, as it always
-did, and every row recorded `gone` or empty since the last vehicle with parts goes back to `pending` (a
-changed site can read as a mix of empty, gone and failed vehicles). At most 10 checks a run (then it stops
-as 75). With no vehicle that has parts yet (a new site), a challenge or block stops as it used to (75 / 65),
+(never from webcache): each is selected in the session, its parts page must name it and list categories,
+and one of its first three category pages must list parts. The homepage and any one of those vehicles fine:
+the trouble is in the rows (one renamed reference vehicle must not read as a changed site). Otherwise the
+run stops, as it always did, and every row recorded `failed`, `gone` or empty since the last vehicle with
+parts goes back to `pending`, claimable at once (a changed site can read as a mix of empty, gone and failed
+vehicles). At most 10 checks a run (then it stops as 75). With no vehicle that has parts yet (a new site), a challenge or block stops as it used to (75 / 65),
 and so do failed and gone streaks (65); an empty streak carries on, since a new site's newest years,
-scraped first, can all be empty. Until then a vehicle handed back by a stop was claimed first by the next run and stopped it again
+scraped first, can all be empty. The check at the end of a run carries on there whatever the streak, or one
+stale row on a new site would stop every run; the rule for a run that read nothing covers it. A reference
+vehicle none of whose first pages could be read is reported as unreadable with the reason, not as showing
+no parts, and a selection request that is down stops the check as unavailable (75). Until then a vehicle handed back by a stop was claimed first by the next run and stopped it again
 (Mazda's old-domain row: 9 runs in the 30 days to 2026-12-10), and five stale rows in a row ended 12 runs in 30 days.
 The empty streak is the guard for a markup change, which would otherwise read every vehicle as having
 nothing to sell, and with refresh off no `no_catalog` or `done` row is looked at again.
+
+**Three ways a broken run read as a healthy job (closed 2026-12-28/29).** The first two were seen in prod
+after the storefront change, the third in the first dev run of the fix (issue
+`docs/issues/2026_12_28_parts_direct_vehicle_moved_into_session.md`):
+- A queue shorter than the failed-streak limit never reached a site check, so the run ended "queue empty",
+  exit 0, with every vehicle failed (Volvo: 2 vehicles, both `UnrecognisedPage`, recorded Succeeded with 0
+  items). A run that ends normally with a streak open now runs the site check before it reports.
+- A stop left the failed rows in their 7-day backoff, so the next run found "nothing due", exited 0 before
+  opening a browser, and the operator mailed that the job had recovered (Mercedes: DataError on 12-27,
+  "nothing due" on 12-28 with its 6 failed rows waiting). A stop after a failed site check now puts the
+  failed rows back to `pending` too, so the next run meets the site again.
+- The site check reads a reference vehicle's first three category pages, so it passes when the fault is
+  further in: every Mazda CX-5 failed on one stale category page of ~340 (§3.6), the streak's check
+  passed, and the run would have ended at its deadline with exit 0 and 0 items. A run in which 3 or more
+  vehicles failed for the first time and none was written with parts now stops as broken. Three, not the
+  streak's five, because a fault at the end of a vehicle's pages takes a vehicle's time to show (prod read
+  one in 11 to 30 minutes, 2026-12-18/19) and a two-hour run meets few. The rows stay `failed`: nothing
+  shows the fault isn't theirs, and put back to `pending` they would stop the next run the same way for as
+  long as they were unreadable. A `failed` row that fails again is not counted, or a caught-up site would
+  stop like this every time its few unreadable vehicles came due. What is left open: a false alarm, once,
+  when three new rows really cannot be read and nothing else is due; and a site with fewer than three new
+  vehicles, which can fail them all and still report success.
 
 ### 3.5 Writing a vehicle
 
@@ -253,27 +290,85 @@ site before), the new site's scrapes update the existing cars and parts in place
 differing between sites (e.g. trim spelled differently) would create new lookup rows; that mapping is
 the cost of a site move, handled when it happens.
 
-Guards (built 2026-10-11, after Audi's redirect was misread as "no catalogue"): a navigation that lands
+Guard (built 2026-10-11, after Audi's redirect was misread as "no catalogue"): a navigation that lands
 on another domain stops the run as broken (exit 65, "site moved"; since 2026-12-10 after a site check, so
-one vehicle's off-site redirect fails only that vehicle), so the job degrades and emails; a vehicle URL
-that redirects elsewhere on the site is never `no_catalog` (`gone` since 2026-12-10, below).
-The one exception is a redirect to the same page with `?brandType=aftermarket`: the site sells only
-aftermarket parts for that vehicle (another brand), so it is `no_catalog`, not a failure (2026-10-13).
+one vehicle's off-site redirect fails only that vehicle), so the job degrades and emails.
 Sites seen moved so far: §0.
 
-Discovery rewrites `page_url` only for vehicles the new site still lists, so a site move or a slug rename
-leaves queue rows behind (2026-12-10, issue `docs/issues/2026_12_10_parts_direct_gm_volvo_mazda_stale_queue_rows.md`
-at the gyopart root):
-- A queue row on another host is fetched on the config's host (same `/v-…` path), and the car is written
-  with that URL. Mazda's 2024 rows kept `www.mazdapartsdirect.com`, whose challenge never clears.
-- A vehicle that redirects to its own model page (`/v-2023-volvo-xc40` or the year picker
-  `/v-mazda-mx-30-ev`), or anywhere else on the site (Mercedes' renamed trims lead to the new trim's page),
-  or answers "Page Not Found", or shows the model's "Trims & Engines" picker at its own URL (canonical
-  link = the model page: Subaru's 2023 Solterra and Infiniti's 2022 Q50 under old engine slugs, recorded
-  as `no_catalog` until 2026-12-10) is **`gone`**: never claimed again, and back to `pending` if discovery
-  lists that same vehicle again. Until 2026-12-10 these were `failed` and came back every 7 days, back to
-  back. A real vehicle with nothing to sell is told apart by its category sidebar (accessories only) and
-  having no canonical link (✅ GM 2027 Enclave, Audi 2026 Q5 pages, 2026-12-10).
+**How a vehicle is addressed (since 2026-12-28; `storefront.py`).** Until storefront release
+`v0.466.2-rc.2026-12-17` every vehicle had its own URL (`/v-{year}-{make}-{model}--{trim}--{engine}`), stored
+in `page_url`. Since then a model year has one set of pages (`/v/{year}/{make}/{model}`, its parts page at
+`…/auto-parts`, a category at `…/{category}`), and they list the parts of whichever vehicle the **session**
+has selected, or of every trim and engine of the model when it has selected none. So:
+- **Select.** The crawl posts the row's year, make, model, trim and engine to `/ajax/vehicle-picker/select`
+  from inside the page, as the site's own picker does. Only a JSON answer that names that same vehicle
+  counts as a selection; a trim the site doesn't have answers HTTP 200 with an HTML page.
+- **Token.** The select needs a CSRF token, and a token is good only with the session cookie it was issued
+  under. It is fetched for each selection from `/ajax/csrf/token`, where the site's own script gets its
+  token (`lib/csrf/token-fetcher.js`). Not read from the page: pages come from the edge cache with an
+  empty `<meta name="csrf-token">` that the page's script fills in, and in a new session that script's
+  request is one of several made at once, none with a session cookie yet. The site answers each with a
+  different cookie and the browser keeps the last (✅ 2026-12-29: 2 or 3 cookies in each of 8 fresh Volvo
+  sessions; GM, BMW and Ford the same, Acura and Audi set one). The page's token was refused (HTTP 403,
+  empty body) in exactly the 2 of those 8 sessions where the token answer's cookie was not the one kept,
+  for as long as the page held it; over four sites it was refused in 10 of 40 fresh sessions. A made-up
+  token gets the same 403 (✅ GM).
+- **A session is used only once its first page has been answered.** `_open_session` waits until none of
+  the first page's requests to the site is unanswered and none was asked or answered for
+  `SESSION_SETTLE_QUIET_S` (requests of a tab replaced after a crash don't count), so the cookie is the
+  one the session keeps before a token is asked for (✅ 2026-12-29, 35 fresh sessions over all 23 sites:
+  29 were set two or three session cookies during the first page, none changed after the wait, and every
+  selection went through at the first try; the first page was already answered in 34, and took 3 s more
+  once, on Mercedes).
+- **A refusal** (401, 403 or 419 from the token or the select request) gets a new token after
+  `REFUSED_WAIT_S`, then a new session, then fails the vehicle. A new session that cures the refusal is
+  not counted; after `MAX_UNCURED_SESSIONS` that did not, the run opens no more for this (✅ the path run
+  live on GM with two made-up tokens: 403, 403, new session, selected). ⚠ Of 65 fresh sessions selecting with a fetched token, before
+  the wait above existed, one (Volvo) refused two in a row. Not explained: the same cause in a slow
+  session is a hypothesis, and that session was not recorded with its cookies.
+- ❌ Wrong until 2026-12-29: "Volvo, BMW, Mercedes and Subaru refuse the selection until the session has
+  navigated to the makes endpoint". That was one pass without the navigation and one with; the refusals
+  were the page's token, and Volvo accepted 3 of 5 sessions without the navigation and stayed refused
+  after it in the other 2. The crawl no longer makes it. The picker's lists
+  (`/ajax/vehicle-picker/next`) take no token (✅ Volvo: the same answer with none and with a bogus one).
+- **Check every page.** A vehicle's pages carry a tile naming the selected vehicle
+  (`p.selected-vehicle-name` + `p.selected-vehicle-detail`), the same names the select answer gives. A page
+  whose tile names another vehicle, or none, is never parsed or cached: the vehicle is selected again and
+  the page read once more, live; still wrong fails the vehicle. Where a page led is believed only then: a
+  category link that leads elsewhere with the vehicle selected is a dead link, whatever the page it leads
+  to names (that page is the edge's copy, below).
+- **Cache per vehicle.** The webcache key is the URL plus `#{trim}--{engine}`, since the URL alone is the
+  model's.
+- **Past the edge cache.** Every vehicle page is fetched with a throwaway query (`?_=<ms>`). Cloudflare
+  caches these pages by URL for a day (`s-maxage=86400`) and serves the copy to every session: the parts
+  page always (✅ GM: an unselected render came back to a selected session as a HIT, 2026-12-28), a
+  category page whenever a session with **no** vehicle selected has loaded it; for a session with one it is
+  `no-store` (✅ Mazda 2025 CX-5 `body--interior-trim-roof`, 2026-12-29: HIT, 73,972 s old, empty tile;
+  with the query BYPASS and the right trim). The first dev run read only the parts page this way, and
+  every CX-5 failed on that one category page of ~340. The tile check is what kept the stale page out.
+- **Unanswered.** Cloudflare challenges the selection request now and then ("Just a moment...", HTTP 403:
+  dev Mazda run, 2026-12-29, the next vehicle's selection went through). That, a server error or no answer
+  is retried after 30 s and 2 min and then counts as the site's trouble, not the vehicle's (§3.4). A plain
+  refusal that survives reopening the picker fails the vehicle.
+- **Gone.** When the site won't select a vehicle, the picker's engine list for that trim decides: not
+  listed → **`gone`** (never claimed again, and back to `pending` if discovery lists that same vehicle
+  again), listed → `failed`. This replaces reading a vehicle URL's redirect (its model page, another
+  vehicle, "Page Not Found", the trims picker), which is how renamed slugs showed until 2026-12-28.
+- **Nothing to sell.** The parts page leads to the model's aftermarket categories
+  (`…/categories?brandType=aftermarket`): `no_catalog` (✅ GM 2027 Sierra 1500 AT4 diesel, whose picker
+  entry says `has_parts: "0"`, 2026-12-28; Mopar 2023 Fiat 500X and Durango Pursuit, Mazda 2026 Mazda 3,
+  2026-12-29). GM's aftermarket page names the vehicle. One that names none is believed only after the
+  vehicle has been selected again, in case the session had lost its selection (⚠ unverified: where a
+  session with no selection is sent), and one that names another vehicle fails this one. So is a parts
+  page that stays put with the category sidebar and no part categories (✅ Toyota 2023 bZ4X XLE,
+  2026-12-29).
+- `page_url`, and `car.url` after it, now hold the model year's page. Rows not scraped since the change
+  keep the old address, which nothing reads: in all 55,717 prod rows it was exactly the five fields joined
+  (✅ 2026-12-28), so nothing is lost by addressing vehicles from the fields.
+
+Discovery lists only what the site lists now, so a slug rename leaves queue rows behind (2026-12-10, issue
+`docs/issues/2026_12_10_parts_direct_gm_volvo_mazda_stale_queue_rows.md` at the gyopart root); those rows
+are the ones the picker no longer lists, and end `gone` as above.
 
 ### 3.7 Running under scrape-job-manager
 
@@ -295,7 +390,8 @@ at the gyopart root):
   request-auth's per-domain permits. The operator's global `maxConcurrentRuns` is 10 in prod (✅,
   shared with the junkyard scrapers). Runs are capped at 8h, round the clock (§0).
 - `health.minItems: 0` — a run that only refreshed nothing because the site was down exits 75 instead,
-  so zero items on exit 0 means "queue empty", which is fine.
+  so zero items on exit 0 means "queue empty", which is fine. A run that scraped nothing because every
+  vehicle failed is not that: it checks the site before it reports (§3.4, since 2026-12-28).
 - Browser (⬜ planned, branch `browserless-sidecar`; deploy 2026-10-13 off-hours): a browserless 2.57
   **sidecar per run** (`scraping.browserSidecar` in the chart, operator `Scraper.sidecars`) on
   `ws://localhost:3000/chromium`, headed, launch options as v2's JSON `launch` parameter with the VPN
@@ -375,7 +471,7 @@ env, which the pool overrides).
   and fetched 8 at a time after its pages.
 - Only `main` is downloaded (user, 2026-12-11; ✅ dev 2026-12-11, image `1880a8d8e1a5`: a VW run's first vehicle
   wrote 34 stored rows and 52 URL-only ones, its 16 new parts' pictures served as large/medium/small sets by
-  gyopart-api; not in prod): the other two
+  gyopart-api; prod since 2026-12-12, main `80fefd0`, first prod run on it not yet checked): the other two
   cost a request each for pixels `main` already has. They are still written as image rows, by URL, with
   `bucket_path` NULL and `saved = false`: gyopart-api reads a part's pictures as large → medium → small rows in
   id order, and the site shows the CDN URLs (`preview` in the part page's grid, `main` in its lightbox).
@@ -415,8 +511,10 @@ env, which the pool overrides).
   the interval, if there is none). A year cut off part-way is listed again from its start, so a site
   whose single year takes longer than a run's window would still never finish. Before this, Audi (14-28
   min per year, 8 years, ~2h20m per run) restarted at 2027 every run and never reached its queue.
-- Picker warm-up: one top-level navigation to `/ajax/vehicle-picker/makes/all` (its JSON is the page
-  body), then the homepage for the CSRF token; picker calls run inside the page.
+- Discovery starts with one top-level navigation to `/ajax/vehicle-picker/makes/all` (its JSON is the page
+  body, the site's makes), then the homepage; picker calls run inside the page (`UpdaterV2._makes`). On
+  2026-10-11 the picker's lists answered 403 before that navigation (⚠ not re-checked on the storefront of
+  2026-12-17, where Volvo's lists answered without it). The lists take no CSRF token (§3.6).
 - Only the site's own makes (2026-10-13; checked on all 16 sites' `makes/all`): Mopar's picker lists 78
   makes and flags its own with `primary_make` (Chrysler, Dodge, Fiat, Jeep, Ram); the Toyota dealer lists
   18 with no flag, so `discovery.OEM_MAKES` names Toyota and Scion; every other site lists only its own

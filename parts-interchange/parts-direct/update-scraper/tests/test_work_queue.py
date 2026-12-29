@@ -56,6 +56,24 @@ def test_claim_order_pending_then_failed_then_stale(cur):
     assert q.claim_next(cur, 1, 180) is None  # fresh one isn't due; leased ones are skipped
 
 
+def test_a_claimed_vehicle_says_what_its_status_was(cur):
+    add(cur, "a", "failed")
+    add(cur, "b", "pending")
+    assert [q.claim_next(cur, 1, 180).status for _ in range(2)] == ["pending", "failed"]
+
+
+@pytest.mark.parametrize("column", ["trim", "engine"])
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_row_without_a_trim_or_engine_is_never_claimed_or_used_as_a_reference(cur, column, value):
+    # It can't be selected on the site, so it would fail on every claim.
+    pending = add(cur, "a", "pending")
+    done = add(cur, "b", "done", last=datetime.utcnow(), car_id=car(cur, parts=2))
+    cur.execute(f"UPDATE scrape_target SET {column} = %s WHERE id IN (%s, %s)", (value, pending, done))
+    assert q.claim_next(cur, 1, 180) is None
+    assert q.queue_counts(cur, 1, 180)["pending"] == {"due": 0, "total": 1}
+    assert q.reference_vehicles(cur, 1, 0, 3) == []
+
+
 def test_lease_hides_a_claimed_vehicle_and_release_returns_it(cur):
     t = add(cur, "a", "pending")
     assert q.claim_next(cur, 1, 180).id == t
@@ -195,7 +213,11 @@ def test_reference_vehicles_are_the_latest_with_parts_one_per_model(cur):
     add(cur, "new", "done", last=now - timedelta(days=2), car_id=car(cur, parts=2), url="https://x/new-2016",
         year="2016")  # same model: only its latest counts
     add(cur, "other", "done", mfr=2, last=now, car_id=car(cur, parts=2), url="https://x/other-mfr")
-    assert q.reference_vehicles(cur, 1, exclude_id=0) == ["https://x/new", "https://x/old"]
-    assert q.reference_vehicles(cur, 1, exclude_id=latest) == ["https://x/new-2016", "https://x/old"]
-    assert q.reference_vehicles(cur, 1, exclude_id=0, limit=1) == ["https://x/new"]
-    assert q.reference_vehicles(cur, 3, exclude_id=0) == []
+    def refs(mfr=1, **kw):  # what the site check needs to select each: the vehicle, not a URL
+        return [(t.year, t.make, t.model, t.trim, t.engine) for t in q.reference_vehicles(cur, mfr, **kw)]
+    new, new_2016, old = [(y, "jeep", m, "base", "v6") for y, m in (("2015", "new"), ("2016", "new"), ("2015", "old"))]
+    assert refs(exclude_id=0) == [new, old]
+    assert refs(exclude_id=latest) == [new_2016, old]
+    assert refs(exclude_id=0, limit=1) == [new]
+    assert refs(mfr=3, exclude_id=0) == []
+    assert q.reference_vehicles(cur, 1, exclude_id=0)[0].id == latest
