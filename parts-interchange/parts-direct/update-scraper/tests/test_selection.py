@@ -10,7 +10,8 @@ from fake_site import GM
 import scraper_v2
 import storefront
 from scraper_v2 import SelectionFailed, UnrecognisedPage, UpdaterV2, VehicleGone, WrongVehicle
-from utils.Exceptions import Browser403Error, Browser429Error
+from utils.CachedParser import CachedParser
+from utils.Exceptions import Browser403Error, Browser429Error, SiteUnavailableError
 from writer import Target
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
@@ -126,6 +127,7 @@ def selector(monkeypatch, answers, listed=None, picker_open=True, **page):
     picker lists `listed` as the trim's engines."""
     u = object.__new__(UpdaterV2)
     u.base_url = GM
+    u.parser = CachedParser(GM)
     u.request_auth = Auth()
     u._picker_open = picker_open
     u._page = Page(answers, **page)
@@ -220,6 +222,24 @@ def test_a_flaky_select_request_is_retried_like_a_flaky_page(monkeypatch):
     u = selector(monkeypatch, [answer(0, "TypeError: Failed to fetch"), answer(502), answer(200, SELECT_OK)])
     assert u._select(SLE) == SHOWN
     assert u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S)
+
+
+CHALLENGE = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body></body></html>'
+
+
+def test_a_challenged_selection_is_tried_again_and_goes_through(monkeypatch):
+    # Dev mazda run, 2026-12-29: one selection answered Cloudflare's challenge page, the next vehicle's
+    # went through. The first refusal opens the picker again; after that it is a flaky request.
+    u = selector(monkeypatch, [answer(403, CHALLENGE), answer(403, CHALLENGE), answer(200, SELECT_OK)])
+    assert u._select(SLE) == SHOWN
+    assert u.navigated == [MAKES, GM] and u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S[:1])
+
+
+def test_a_challenge_that_does_not_clear_is_the_sites_trouble_not_the_vehicles(monkeypatch):
+    u = selector(monkeypatch, [answer(403, CHALLENGE)] * 4)
+    with pytest.raises(SiteUnavailableError, match="Just a moment"):
+        u._select(SLE)
+    assert u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S) and u.picker_asked == []
 
 
 def test_a_select_request_that_keeps_failing_fails_the_vehicle(monkeypatch):

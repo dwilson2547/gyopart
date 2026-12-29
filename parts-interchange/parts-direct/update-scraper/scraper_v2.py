@@ -713,7 +713,8 @@ class UpdaterV2:
         selection: without one the same URLs list the whole model's parts.
 
         Raises VehicleGone when the site's picker no longer offers the trim and engine, SelectionFailed
-        when it does but the site would not select them."""
+        when it does but the site would not select them, SiteUnavailableError when the answer is a
+        challenge or maintenance page that doesn't clear: the site's trouble, as on one of its pages."""
         if not (t.trim and t.engine):  # nothing to select with, and no reason to call the vehicle gone
             raise SelectionFailed("the queue row has no trim or engine")
         site = urlparse(self.base_url).netloc
@@ -738,7 +739,10 @@ class UpdaterV2:
                 reopened = True
                 self._picker_open = False
                 continue
-            if (status == 0 or status >= 500) and waits:  # a flaky request, like a flaky page
+            # Cloudflare challenges this request now and then ("Just a moment...", 403: dev mazda run,
+            # 2026-12-29, the next vehicle's selection went through); a block raises from the check.
+            unavailable = status != 200 and self._unavailable(body)
+            if (status == 0 or status >= 500 or unavailable) and waits:  # a flaky request, like a flaky page
                 wait = waits.pop(0)
                 print(f"  vehicle selection answered {status}; retrying in {wait}s", flush=True)
                 time.sleep(wait)
@@ -748,11 +752,21 @@ class UpdaterV2:
         if shown:
             return shown
         said = " ".join(body[:120].split())
+        if unavailable:
+            raise SiteUnavailableError(f"vehicle selection answered HTTP {status}: {said!r}")
         if status != 200:
             raise SelectionFailed(f"selecting the vehicle answered HTTP {status}: {said!r}")
         if not self._listed(t, token):
             raise VehicleGone("the site's vehicle picker no longer lists this trim and engine")
         raise SelectionFailed(f"the picker lists the vehicle but selecting it answered {said!r}")
+
+    def _unavailable(self, body: str) -> bool:
+        """Is this answer the site's challenge or maintenance page, as check_page reads one?"""
+        try:
+            self.parser.check_page(body)
+        except SiteUnavailableError:
+            return True
+        return False
 
     def _listed(self, t: Target, token: str) -> bool:
         """Does the site's picker still offer t's engine under its trim? What tells a vehicle the site
