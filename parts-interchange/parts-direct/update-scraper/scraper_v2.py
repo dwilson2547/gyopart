@@ -321,8 +321,11 @@ class FailureStreaks:
         self.limit = dict(self.LIMITS)
         self.ids: dict[str, list[int]] = {k: [] for k in self.LIMITS}
         self.last: dict[str, str] = {}
+        self.read = 0  # vehicles written with parts this run
+        self.failed: list[int] = []  # every row that failed this run, site checks passed or not
 
     def ok(self) -> None:
+        self.read += 1
         for ids in self.ids.values():
             ids.clear()
 
@@ -330,6 +333,8 @@ class FailureStreaks:
         """Count one vehicle; True when its streak has reached the limit."""
         self.ids[kind].append(target_id)
         self.last[kind] = what
+        if kind == "failed":
+            self.failed.append(target_id)
         return len(self.ids[kind]) >= self.limit[kind]
 
     def passed(self, kind: str) -> None:
@@ -709,6 +714,8 @@ class UpdaterV2:
 
         Raises VehicleGone when the site's picker no longer offers the trim and engine, SelectionFailed
         when it does but the site would not select them."""
+        if not (t.trim and t.engine):  # nothing to select with, and no reason to call the vehicle gone
+            raise SelectionFailed("the queue row has no trim or engine")
         site = urlparse(self.base_url).netloc
         form = storefront.select_form(t.year, t.make, t.model, t.trim, t.engine)
         reopened = False
@@ -764,27 +771,34 @@ class UpdaterV2:
         model's; returned, and cached, only if it is the page asked for and names t. One that names
         another vehicle or none gets the vehicle selected again and one more live read.
 
+        Fetched past the site's edge cache (storefront.uncached): Cloudflare keeps for a day any of these
+        pages that a session with no vehicle selected has loaded, and serves that copy to every session.
+
         Raises PageNotFound for a category link that leads elsewhere, RedirectedAway for the parts page
-        doing so (except to the aftermarket categories: _categories), WrongVehicle if the tile is still
-        wrong after selecting again."""
+        doing so, NoCatalog when it leads to the model's aftermarket categories (the site has no OEM parts
+        for the vehicle), WrongVehicle if the tile is still wrong after selecting again."""
         wanted = _path(url)
 
         def problem(content: str, final: str) -> Optional[Exception]:
+            got = storefront.shown_vehicle(content)
+            named = storefront.same_vehicle(got, shown)
+            if got and not named:  # another vehicle's page, or the model's: the session lost its selection
+                return WrongVehicle(f"page shows {got!r}, not {shown!r}: {url}")
             if _path(final) != wanted:
                 if not parts_page:
                     return PageNotFound(f"category link leads to {final}")
-                if "brandtype=aftermarket" not in urlparse(final).query.lower():
-                    return RedirectedAway(f"the vehicle's parts page led to {final}")
-            got = storefront.shown_vehicle(content)
-            if not storefront.same_vehicle(got, shown):
-                return WrongVehicle(f"page shows {got or 'no vehicle'!r}, not {shown!r}: {url}")
+                if "brandtype=aftermarket" in urlparse(final).query.lower():
+                    return NoCatalog()
+                return RedirectedAway(f"the vehicle's parts page led to {final}")
+            if not named:
+                return WrongVehicle(f"page shows no vehicle, not {shown!r}: {url}")
             return None
 
         key = storefront.page_key(url, t.trim, t.engine)
         for again in (False, True):
             try:
-                return self.get_page(storefront.uncached(url) if parts_page else url, max_age=max_age,
-                                     live=live or again, key=key, accept=problem)
+                return self.get_page(storefront.uncached(url), max_age=max_age, live=live or again, key=key,
+                                     accept=problem)
             except WrongVehicle as ex:
                 if again:
                     raise
@@ -1057,8 +1071,8 @@ class UpdaterV2:
         for cat in categories[:3]:
             try:
                 src = self._vehicle_page(t, shown, cat["url"], live=True)
-            except (PageRetrievalError, WrongVehicle):
-                continue
+            except (PageRetrievalError, WrongVehicle, SelectionFailed, VehicleGone, UnrecognisedPage):
+                continue  # that page, or selecting the vehicle again for it: the next reference decides
             _diag, plist = self.parser.parse_cached_page(src, PageType.DIAGRAMS, {
                 "base_car_url": storefront.model_url(self.base_url, t.year, t.make, t.model),
                 "category_page_url": cat["url"]})
@@ -1209,8 +1223,7 @@ class UpdaterV2:
                     continue
                 pause = random.uniform(*self.spacing_s)
                 time.sleep(pause)
-            if self.stats.stop_reason != "deadline":  # at the deadline there is no time left for it
-                self._check_before_reporting(conn, mfr_id, streaks)
+            self._check_before_reporting(conn, mfr_id, streaks)  # at a deadline too: the Job's margin covers it
             # Let queued images finish (within the deadline) and record them.
             print(f"draining {self.images.pending()} queued images", flush=True)
             self.images.drain(conn, mfr_id, self.deadline)
@@ -1330,17 +1343,28 @@ class UpdaterV2:
         print(f"  put {len(target_ids)} vehicle(s) recorded failed, gone or empty back in the queue", flush=True)
 
     def _check_before_reporting(self, conn, mfr_id: int, streaks: FailureStreaks) -> None:
-        """The queue ran out (or the vehicle limit was reached) with vehicles failed, gone or empty since
-        the last one written with parts, too few to have triggered a site check. Nothing in such a run
-        shows that the site still reads, so check before it is reported as a success: Volvo's run of
-        2026-12-28 ended "Succeeded, 0 items" with both of its vehicles failing on a changed site."""
+        """A run about to report success must have earned it. Two ways it has not:
+
+        It ends with vehicles failed, gone or empty since the last one written with parts, too few to
+        have triggered a site check, so nothing in it shows that the site still reads: check now. Volvo's
+        run of 2026-12-28 ended "Succeeded, 0 items" with both of its vehicles failing on a changed site.
+
+        The site check passes, yet MAX_CONSECUTIVE_FAILURES or more vehicles failed and not one was read.
+        The check reads a reference vehicle only as far as its first category pages, so it cannot see a
+        fault further in: the dev Mazda run of 2026-12-29 failed every vehicle on one stale category page
+        in ~340 while the check passed. That is a broken scraper, not bad rows: stop as one, and give the
+        rows back so the next run meets the fault again instead of finding nothing due."""
         kinds = streaks.open_kinds()
-        if not kinds or self._site_checks >= MAX_SITE_CHECKS:
-            return
-        stop = self._site_check(conn, mfr_id, 0, None)
-        if stop is not None:
-            self._reopen(conn, streaks.rows())
-            raise RunStopped(stop.exit_code, f"{'; '.join(streaks.describe(k) for k in kinds)}; {stop.reason}")
+        if kinds and self._site_checks < MAX_SITE_CHECKS:
+            # With no vehicle to compare against, failed or gone rows stop the run as they do mid-run.
+            stop = self._site_check(conn, mfr_id, 0, 65 if {"failed", "gone"} & set(kinds) else None)
+            if stop is not None:
+                self._reopen(conn, streaks.rows())
+                raise RunStopped(stop.exit_code, f"{'; '.join(streaks.describe(k) for k in kinds)}; {stop.reason}")
+        if not streaks.read and len(streaks.failed) >= MAX_CONSECUTIVE_FAILURES:
+            self._reopen(conn, streaks.failed)
+            raise RunStopped(65, f"{len(streaks.failed)} vehicles failed and none was read this run, though the "
+                                 f"site check passes; last: {streaks.last.get('failed')}")
 
     def _hand_back(self, conn, t: Target) -> None:
         conn.rollback()

@@ -72,9 +72,12 @@ def parts_url(base_url: str, year, make: str, model: str) -> str:
 
 
 def uncached(url: str) -> str:
-    """url with a throwaway query. The parts page is cached at the edge by URL for a day
-    (s-maxage=86400), selection and all: the copy served belongs to whichever session rendered it. A
-    query the edge hasn't seen makes the site render the page for this session."""
+    """url with a throwaway query, for a page whose content depends on the selected vehicle. Cloudflare
+    caches such a page by URL for a day (s-maxage=86400) and serves the copy to every session: the parts
+    page always, a category page whenever a session with no vehicle selected has loaded it (with one
+    selected it is no-store). Mazda, 2026-12-29: a category page came back as a 20-hour-old copy naming no
+    vehicle, to a session that had one selected. A query the edge hasn't seen makes the site render the
+    page for this session."""
     return f"{url}?_={time.time_ns() // 1_000_000}"
 
 

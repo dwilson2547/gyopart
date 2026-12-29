@@ -208,6 +208,14 @@ def test_a_selection_refused_twice_fails_the_vehicle(monkeypatch):
     assert u.navigated == [MAKES, GM] and u.picker_asked == []  # never asked whether it is gone
 
 
+def test_a_row_without_a_trim_or_engine_fails_and_is_never_called_gone(monkeypatch):
+    for trim, engine in ((None, "5-3l-v8-gas"), ("sle", None), ("", "")):
+        u = selector(monkeypatch, [])
+        with pytest.raises(SelectionFailed, match="no trim or engine"):
+            u._select(Target(1, 1, "2026", "gmc", "sierra-1500", trim, engine, None))
+        assert u._page.posts == [] and u.picker_asked == []
+
+
 def test_a_flaky_select_request_is_retried_like_a_flaky_page(monkeypatch):
     u = selector(monkeypatch, [answer(0, "TypeError: Failed to fetch"), answer(502), answer(200, SELECT_OK)])
     assert u._select(SLE) == SHOWN

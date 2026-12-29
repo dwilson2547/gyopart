@@ -28,16 +28,18 @@ def fake_site(base_url, pages, parser, final_urls=None, shows=None, shown=SHOWN,
     """An UpdaterV2 whose site is `pages`: url → html, or an exception to raise; any other URL is a part
     page. A page of the selected vehicle is checked as the real get_page checks it: `final_urls[url]` is
     where the read ended up (default: the URL), and its tile names `shows[url]` (default: the selected
-    vehicle; a list gives one answer per read) unless the html carries a tile of its own. Selecting a
-    vehicle answers `shown`. Reads are recorded in u.calls as (url, kwargs), selections in u.selected."""
+    vehicle; a list gives one answer per read; "" for a page with no tile) unless the html carries a tile
+    of its own. Selecting a vehicle answers `shown`. Reads are recorded in u.calls as (url, kwargs) and,
+    as the URL really asked for, in u.fetched; selections in u.selected."""
     u = object.__new__(UpdaterV2)  # skip __init__: it needs real service URLs
     u.base_url = base_url
     u.parser = parser
-    u.calls, u.selected = [], []
+    u.calls, u.fetched, u.selected = [], [], []
     final_urls, shows = final_urls or {}, dict(shows or {})
 
     def get_page(url, **kw):
-        url = url.split("?_=")[0]  # the parts page is read under a throwaway query
+        u.fetched.append(url)
+        url = url.split("?_=")[0]  # a vehicle's pages are read under a throwaway query
         u.calls.append((url, kw))
         result = pages.get(url, "part")
         if isinstance(result, Exception):

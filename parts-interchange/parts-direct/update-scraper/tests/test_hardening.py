@@ -64,17 +64,37 @@ def test_crawl_reads_the_categories_of_the_selected_vehicle():
     assert len(u._categories(target(), SLE)) == 340
 
 
+AFTERMARKET = GM + "/v/2027/gmc/sierra-1500/categories?brandType=aftermarket"
+
+
 def test_crawl_records_a_real_empty_vehicle_as_no_catalogue():
     # Its parts page leads to the aftermarket categories, still naming the vehicle.
     parts_2027 = parts_page(GM, target(year="2027"))
-    u = crawler({parts_2027: fixture("no_parts_page.html")}, shown=AT4,
-                final_urls={parts_2027: GM + "/v/2027/gmc/sierra-1500/categories?brandType=aftermarket"})
+    u = crawler({parts_2027: fixture("no_parts_page.html")}, shown=AT4, final_urls={parts_2027: AFTERMARKET})
     with pytest.raises(NoCatalog):
         u.crawl(target(year="2027", trim="at4", engine="3-0l-l6-diesel"))
 
 
-def test_a_cached_empty_vehicle_is_no_catalogue_too():
-    parts_2027 = parts_page(GM, target(year="2027"))  # read from the cache: no redirect to see
+def test_the_aftermarket_redirect_alone_says_no_catalogue():
+    # Only GM's aftermarket page has been seen (2026-12-28): another store's may carry no tile or sidebar.
+    parts_2027 = parts_page(GM, target(year="2027"))
+    u = crawler({parts_2027: "<html>aftermarket</html>"}, shown=AT4, final_urls={parts_2027: AFTERMARKET},
+                shows={parts_2027: ""})
+    with pytest.raises(NoCatalog):
+        u.crawl(target(year="2027", trim="at4", engine="3-0l-l6-diesel"))
+    assert u.selected == [1]
+
+
+def test_an_aftermarket_page_naming_another_vehicle_is_not_this_ones_answer():
+    parts_2027 = parts_page(GM, target(year="2027"))
+    u = crawler({parts_2027: "<html>aftermarket</html>"}, shown=AT4, final_urls={parts_2027: AFTERMARKET},
+                shows={parts_2027: "2027 GMC Sierra 1500 Denali 6.2L V8 - Gas"})
+    with pytest.raises(WrongVehicle):
+        u.crawl(target(year="2027", trim="at4", engine="3-0l-l6-diesel"))
+
+
+def test_a_parts_page_with_the_sidebar_and_no_part_categories_is_no_catalogue_too():
+    parts_2027 = parts_page(GM, target(year="2027"))  # no redirect: the page itself says so
     u = crawler({parts_2027: fixture("no_parts_page.html")}, shown=AT4)
     with pytest.raises(NoCatalog):
         u.crawl(target(year="2027", trim="at4", engine="3-0l-l6-diesel"))
@@ -105,6 +125,25 @@ def test_every_page_of_a_vehicle_is_cached_under_its_trim_and_engine():
     keys = {url: kw.get("key") for url, kw in u.calls}
     assert keys[PARTS] == PARTS + "#sle--5-3l-v8-gas" and keys[cats[0]] == cats[0] + "#sle--5-3l-v8-gas"
     assert keys[f"{GM}/oem-parts/pn-ok"] is None  # a part's page is the same for every vehicle
+
+
+def test_every_page_of_a_vehicle_is_fetched_past_the_edge_cache():
+    # Mazda dev run, 2026-12-29: one category page in ~340 came back from Cloudflare as a 20-hour-old
+    # copy naming no vehicle, and failed every vehicle of the model.
+    cats = [f"{SIERRA}/c0"]
+    u = crawler({PARTS: "vehicle", cats[0]: "ok"}, Parser(cats))
+    u.crawl(target())
+    assert [url.split("?_=")[0] for url in u.fetched] == [PARTS, cats[0], f"{GM}/oem-parts/pn-ok"]
+    assert ["?_=" in url for url in u.fetched] == [True, True, False]
+
+
+def test_a_redirected_category_page_naming_no_trim_is_not_yet_a_dead_link():
+    # The session lost its selection: select again first, and only then believe where the link leads.
+    cat = f"{SIERRA}/c0"
+    u = crawler({cat: "x"}, final_urls={cat: SIERRA}, shows={cat: ["2026 GMC Sierra 1500", SLE]})
+    with pytest.raises(PageRetrievalError, match="category link leads to"):
+        u._vehicle_page(target(), SLE, cat)
+    assert u.selected == [1] and len(u.calls) == 2
 
 
 @pytest.mark.parametrize("final", ["/", "/login", "/v/2026/gmc/sierra-1500"])
@@ -530,6 +569,12 @@ def test_site_check_fails_when_the_reference_vehicle_shows_no_parts(monkeypatch)
     assert "no parts on the first category pages" in u._site_check(Conn(), 1, 99, 65).reason
 
 
+def test_site_check_reads_past_a_reference_page_whose_vehicle_would_not_select_again(monkeypatch):
+    u = checker(monkeypatch, TAHOE, {TAHOE_CATS[0]: SelectionFailed("selecting the vehicle answered HTTP 502")})
+    assert u._site_check(Conn(), 1, 99, 65) is None
+    assert [url for url, _kw in u.calls] == [TAHOE_PARTS, *TAHOE_CATS]
+
+
 def test_site_check_fails_when_the_reference_vehicles_parts_page_leads_elsewhere(monkeypatch):
     u = checker(monkeypatch, TAHOE, final_urls={TAHOE_PARTS: GM + "/v/2025/chevrolet/tahoe"})
     stop = u._site_check(Conn(), 1, 99, 65)
@@ -610,7 +655,43 @@ def test_a_run_ending_on_failed_vehicles_checks_the_site_before_reporting_succes
     with pytest.raises(RunStopped) as stop:
         u._check_before_reporting(Conn(), 1, s)
     assert stop.value.exit_code == 65 and stop.value.reason.startswith("2 vehicles failed in a row; last: ")
-    assert queue == [("reopen", [41, 42])] and u.unchecked == [None]
+    assert queue == [("reopen", [41, 42])]
+
+
+def test_the_end_check_without_a_vehicle_to_compare_with_stops_as_a_streak_would(monkeypatch, queue):
+    for kind, unchecked in (("failed", 65), ("gone", 65), ("empty", None)):
+        u = ending(monkeypatch)
+        s = FailureStreaks()
+        s.record(kind, 41, "x")
+        u._check_before_reporting(Conn(), 1, s)
+        assert u.unchecked == [unchecked]
+
+
+def test_a_run_in_which_every_vehicle_failed_is_not_a_success_though_the_site_reads(monkeypatch, queue):
+    # Dev Mazda run, 2026-12-29: each vehicle failed some ten minutes in on one stale category page, the
+    # site check (a reference vehicle's first category pages) passed, and the run would have ended at its
+    # deadline as a success with 0 items.
+    u = ending(monkeypatch)
+    s = FailureStreaks()
+    for tid in range(41, 46):
+        s.record("failed", tid, "WrongVehicle: page shows '2025 Mazda CX-5'")
+    s.passed("failed")  # the streak's own site check passed mid-run
+    s.record("failed", 46, "WrongVehicle: page shows '2025 Mazda CX-5'")
+    with pytest.raises(RunStopped) as stop:
+        u._check_before_reporting(Conn(), 1, s)
+    assert stop.value.exit_code == 65 and stop.value.reason.startswith("6 vehicles failed and none was read")
+    assert queue == [("reopen", [41, 42, 43, 44, 45, 46])]
+
+
+def test_failed_vehicles_among_ones_that_read_are_bad_rows_and_the_run_a_success(monkeypatch, queue):
+    u = ending(monkeypatch)
+    s = FailureStreaks()
+    s.ok()
+    for tid in range(41, 47):
+        s.record("failed", tid, "x")
+    s.passed("failed")
+    u._check_before_reporting(Conn(), 1, s)
+    assert queue == [] and u.checks == []
 
 
 def test_a_run_ending_on_failed_vehicles_with_a_healthy_site_is_a_success(monkeypatch, queue):
