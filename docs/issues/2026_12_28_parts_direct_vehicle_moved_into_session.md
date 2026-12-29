@@ -1,6 +1,6 @@
 # parts-direct: the storefront moved the vehicle into the session, and every site stopped
 
-**Date:** 2026-12-28 · **Status:** fixed on `dev` and running in the dev cluster; **prod not fixed** (promotion and the data repair wait for the owner's go-ahead)
+**Date:** 2026-12-28 · **Status:** the storefront change is fixed and in prod since 2026-12-29 (the ten vehicles are re-queued), and prod has written vehicles again. **Prod is not healthy:** most prod runs are stopped by Cloudflare's "Verify you are human" challenge on the VPN exits, which is open (see *Prod, 2026-12-29*)
 
 ## Symptom
 
@@ -112,7 +112,7 @@ From a browser on the home connection (a few dozen requests) and from the scrape
 
 ## Fix
 
-gyopart `dev`, `8308ef3` to `c3fe258` (`parts-interchange/parts-direct/update-scraper/`; design in its
+gyopart `8308ef3` to `c3fe258`, and `2ec277c` after the first prod runs (`parts-interchange/parts-direct/update-scraper/`; design in its
 `docs/design-v2.md` §3.4 and §3.6):
 
 - **`storefront.py` (new): how the site addresses a vehicle.** The crawl selects the vehicle in its session
@@ -146,6 +146,8 @@ gyopart `dev`, `8308ef3` to `c3fe258` (`parts-interchange/parts-direct/update-sc
   whatever the site check said (hole 4). The rows stay `failed`. A `failed` row failing again is not
   counted. This is a new rule nobody asked for: it can raise one false alarm when three new rows really
   cannot be read and nothing else is due.
+- **A page's text is read without what the site's ad script adds** (`2ec277c`, found in prod: see *Prod,
+  2026-12-29*).
 - Removed with it: the canonical-link and trims-page logic, `VehicleMoved`, `NotOem`, the offline replay
   `tests/crawl_check.py` and the two fixtures of the old vehicle pages.
 
@@ -185,7 +187,8 @@ What that did to the data, as far as it was measured:
 - The last three rows are a handful of pages each: the session had the vehicle selected (its old URL set
   it), and the few unnamed pages are the edge-cached copies described above.
 
-**Repair (⬜ not done, needs a prod write):** set these ten rows back to `pending`. Writing a vehicle
+**Repair (✅ re-queued 2026-12-29 07:36 UTC, owner's go-ahead; ⬜ none re-scraped yet at 08:31):** the ten rows were
+set back to `pending`. Writing a vehicle
 replaces its part links and diagrams in one transaction (`writer.write_vehicle`: `DELETE FROM car_parts WHERE
 car_id = …`, then the scrape's parts), and the new crawl reads under new cache keys, so none of the pages
 above is used again. Part rows first created from those pages stay; they are real parts of the make, only
@@ -202,7 +205,7 @@ that day were sampled by the first pass only.
 
 ## Verification
 
-- **Unit tests** (python 3.12, the scraper's requirements, a throwaway Postgres 16): 244 pass. 4 fail, and
+- **Unit tests** (python 3.12, the scraper's requirements, a throwaway Postgres 16): 248 pass. 4 fail, and
   fail the same way on the commit this work started from: `tests/test_image_sizes.py` (3) and
   `tests/test_writer_limits.py` (1) write `image.content_hash`, which the test schema from the pinned
   `dwilson-parts-interchange-common==0.3.0` lacks. Not part of this change.
@@ -266,16 +269,72 @@ that day were sampled by the first pass only.
 - **Reviews:** five correctness passes and a quality pass over the branch; what they changed is in the
   commit messages of `239e128`, `d1b4db1`, `5d3f3a0`, `f4fa6f5`, `3919c84` and `c3fe258`. The second pass
   found eight problems, the third five, the fourth six and the fifth four, most of them in what was added
-  after the pass before. The last change (`c3fe258`) has had no review of its own. One finding of the first pass was left: a picker answer that is not
+  after the pass before. The last two changes (`c3fe258`, `2ec277c`) have had no review of their own. One finding of the first pass was left: a picker answer that is not
   a list fails the vehicle rather than calling it gone (seen live on GM only: a missing trim answers `[]`).
+
+## Prod, 2026-12-29
+
+Promoted with the owner's go-ahead: `dev` merged into `main` (`ca6ff7b`), image `35397230…` pinned in
+`values-prod.yaml` (`e5734a4`), applied by Argo at 07:36 UTC; the ten rows re-queued at the same time. The
+image change gave the 13 Suspended jobs a probe run each, five at a time.
+
+**What the first hour showed** (07:36 to 08:31 UTC, 16 runs started):
+
+- **The new storefront is read.** In their first 17 minutes the runs stored 100 (Audi), 159 (GM), 78 (BMW)
+  and 76 (Hyundai) pages under per-vehicle keys, each stored only after its tile named the vehicle.
+- **Two vehicles written**, both by the Jaguar run and both new: 2021 F-Pace R-Dynamic S (2,058 parts, 180
+  diagrams) and 2021 F-Pace S (2,052 parts, 180 diagrams), about 16 minutes each.
+- **11 of the 16 runs ended with exit 75** on Cloudflare challenge pages (BMW, Ford twice, GM, Hyundai,
+  Kia, Mazda, Mopar, Nissan, Porsche, Toyota), after anything from no page (Kia) to 18 minutes of reading
+  (GM). Five were still running at 08:31 (Audi, BMW, GM, Jaguar, VW). Exit 75 is retried by the operator,
+  and the pages read stay cached under the vehicle's key.
+- **Ford pages were rejected as another vehicle's**: "page shows '2024 Ford Maverick Ford Parts Online XL
+  2.5L L4 - Electric/Gas'". Ford's store runs Google's ad script (AdSense "ad intents"), which rewrites the
+  rendered page: it turns words of the page's own text into links (`a.google-anno`, the word kept in
+  `span.google-anno-t`) and hangs chips with text of its own next to them (`.google-anno-sc`, "Ford Parts
+  Online"). A chip landed inside the tile. The markup was captured from the heading of the one Ford page
+  the run stored; the rejected pages themselves are never stored. Of the pages those runs stored, only
+  Ford's carried additions (1 of 1; none of 25 each on Audi, GM and BMW). Fixed in `2ec277c`
+  (`without_ad_annotations`, used by the tile reader and the diagram-page parser), unit tested with the
+  captured markup, run in dev (Alfa Veloce written with the same 1,242 parts and 120 diagrams, exit 0), and
+  promoted with the owner's go-ahead (`259e666`, pin `50c4250`, image `aad84c1a…`, applied by 08:12 UTC).
+  ⬜ Not yet seen working on Ford in prod: no Ford run on that image had got past a challenge by 08:31. Not
+  reproduced from a local browser either: Ford's pages carried no chip there.
+
+**The challenge is on the exit, not the browser** (measured once, one site, one exit):
+
+| Kia, 2023 Sorento Hybrid SX Prestige, same local browser and code, minutes apart | through `nordvpn-proxy-0` (exit 66.45.113.30) | no proxy |
+|---|---|---|
+| page navigations that met the challenge page | 2 (the 3rd and the 16th) | 0 of 32 |
+| token requests answered 403 with the challenge page | 2 of 3 probes | 0 of 4 |
+| select requests answered 403 | 3 in a row (one vehicle page failed) | 0 |
+| category pages read | about 20 in 15 minutes (my time limit) | 30 of 30 in under 10 |
+
+The page is Cloudflare's managed challenge with a "Verify you are human" checkbox (Turnstile). It did not
+clear by itself in 105 s either time, so the crawl's 45 s wait for an interstitial cannot help. The crawl
+does not click it, and nothing was built to.
+
+What that does to a run: a challenged page costs a new session and a new selection; a challenged token or
+select request is retried after 30 s and 2 min, which mostly fails again (Ford 6 of 6, Kia, Jaguar), then
+the vehicle fails as the site's trouble, the site check meets the same page, and the run exits 75.
+
+⚠ Hypothesis, not measured: a challenged token request passes after a page load rather than after a wait.
+For: both times the probe above was challenged, the token request after one homepage load answered 200.
+Against: two cases, and the challenge may simply come and go per request. The check: on a challenged exit,
+alternate "wait 30 s" and "load the homepage" before the retry over a few dozen challenged requests.
+
+⚠ Not known: whether the exits were challenged like this before 2026-12-17 (the old image's runs since
+then never got far enough to tell: yesterday's 7 runs that reported success found nothing due and made no
+request), and whether five runs at once make it worse.
 
 ## Not done
 
-- **Prod is unchanged.** The fix is on `dev` and in the `gyopart-dev` namespace only. Prod still runs the
-  old image, 13 jobs are Suspended and the other 8 find nothing due or fail. Promotion is a merge of `dev`
-  into `main` plus the image pin in `values-prod.yaml`; the image change gives each Suspended job one probe
-  run.
-- **The ten vehicles above are not repaired.**
+- **Cloudflare's challenge on the VPN exits has no fix.** Until it has one, a prod run reads for a few
+  minutes to a few tens of minutes and stops with 75; vehicles do get written (two in the first hour), far
+  slower than the backlog needs. Options not tried: an egress Cloudflare trusts more than these VPN
+  addresses, fewer runs at once, a slower pace per exit.
+- **The ad-script fix is not seen working on Ford in prod** (above).
+- **The ten re-queued vehicles are not re-scraped yet** (all `pending` at 08:31 UTC).
 - **The one refusal of fetched tokens is not explained** and was not caught again (1 of 65 sessions
   before the wait for the first page existed). The wait guards against the measured cause; whether it
   covers that case is a hypothesis. If a refusal happens anyway the crawl takes a new token, then a new
@@ -312,6 +371,11 @@ that day were sampled by the first pass only.
 - Counting refusals named no cause in five passes. Recording what the refusal could depend on (which
   cookie each answer set, which the browser kept, which scope each token named) named it in one pass of
   eight sessions.
+- Two small sites in dev did not show what prod's sites do. Ford's ad script and the challenge rate on
+  the exits both appeared in the first ten minutes of prod. Before promoting a change to how pages are
+  read, run it once on a large site through the prod egress, or expect the first prod hour to be the test.
+- What a rendered page holds is not only what the site wrote. Third-party scripts edit the DOM, and the
+  stored page is the edited one.
 - A fake that accepts anything proves nothing about the library behind it. The wait for the first page
   passed its unit tests and failed its first live run: Playwright sets an attribute on its event
   handlers, and one of them was a built-in method.
