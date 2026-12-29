@@ -241,6 +241,11 @@ def _path(url: str) -> str:
     return urlparse(url or "").path.rstrip("/")
 
 
+def _said(body: str) -> str:
+    """The start of an answer on one line, for a message."""
+    return " ".join(body[:120].split())
+
+
 def _no_categories(page: str) -> Exception:
     """What a parts page without OEM categories means. A vehicle with nothing to sell keeps the category
     sidebar, with accessory or aftermarket categories only: no catalogue. Without the sidebar it isn't an
@@ -307,9 +312,9 @@ class PageNotFound(PageRetrievalError):
 
 class UnrecognisedPage(Exception):
     """A page that should hold the catalogue doesn't look like one: the parts page has no category list
-    at all, none of its category pages could be read, or a page carries no CSRF token. Markup drift, not
-    an empty vehicle: the vehicle fails (and counts toward a site check), and is never recorded as having
-    nothing to sell."""
+    at all, none of its category pages could be read, or the token endpoint gives no token. Markup
+    drift, not an empty vehicle: the vehicle fails (and counts toward a site check), and is never recorded
+    as having nothing to sell."""
 
 
 class FailureStreaks:
@@ -453,7 +458,6 @@ class UpdaterV2:
         self._context: "BrowserContext | None" = None
         self._reconnects = 0
         self._page: "Page | None" = None
-        self._picker_open = False
         self._page_navigations = 0
         self._page_crashes = 0
         self._failed_fetches_in_row = 0
@@ -529,7 +533,6 @@ class UpdaterV2:
         # patches; on a current Chromium that mismatch is what got challenged (2026-10-11), while the
         # unmodified headed browser passed.
         self._context = self._browser.new_context(viewport=None, locale="en-US")
-        self._picker_open = False
         self._page = None
         self._new_page()
         # Homepage first: clears Cloudflare once for the whole session.
@@ -687,29 +690,50 @@ class UpdaterV2:
             print(f"webcache store failed ({type(ex).__name__}), continuing: {url}")
         return content
 
-    def _csrf_token(self) -> str:
-        """The CSRF token of the page the tab is on, which the site's AJAX endpoints require; from the
-        homepage when the tab isn't on a page of the site that carries one."""
+    def _ajax(self, what: str, js: str, args) -> tuple[int, str]:
+        """One of the site's AJAX endpoints, requested from inside a page of the site (storefront.*_JS)
+        under a permit: its status and body. A Cloudflare block and a 429 are raised as the run's. A
+        challenge or maintenance page, a server error or no answer at all is retried like a flaky page and
+        then raised as the site's trouble, as on one of its pages. Cloudflare challenges these requests
+        now and then ("Just a moment...", 403: dev mazda run, 2026-12-29; the next vehicle's went through)."""
         site = urlparse(self.base_url).netloc
-        for go_home in (False, True):
-            if go_home:
-                self._navigate_retrying(self.base_url)
-            if urlparse(self._page.url).netloc == site:
-                token = self._read(lambda: self._page.evaluate(storefront.CSRF_JS))
-                if token:
-                    return token
-        raise UnrecognisedPage("no CSRF token on the homepage (markup changed?)")
+        if urlparse(self._page.url).netloc != site:  # the request must come from a page of the site
+            self._navigate_retrying(self.base_url)
+        waits = list(FETCH_RETRY_WAITS_S)
+        while True:
+            with self.request_auth.acquire(site) as permit:
+                answer = self._read(lambda: self._page.evaluate(js, args))
+                permit.set_status(answer["status"])
+            status, body = answer["status"], answer["body"]
+            if is_hard_block(status, body):
+                raise Browser403Error(f"{what} blocked by Cloudflare ({status})")
+            if status == 429:
+                raise Browser429Error(f"{what} answered 429")
+            if not (status == 0 or status >= 500 or (status != 200 and self._unavailable(body))):
+                return status, body
+            if not waits:
+                raise SiteUnavailableError(f"{what} answered HTTP {status}: {_said(body)!r}")
+            wait = waits.pop(0)
+            print(f"  {what} answered {status}; retrying in {wait}s", flush=True)
+            time.sleep(wait)
 
-    def _open_picker(self) -> str:
-        """Let the session use the site's vehicle-picker endpoints (its lists and the selection): on some
-        sites they answer 403 until the session has made one top-level navigation to the makes endpoint
-        (found 2026-10-11; on 2026-12-28 Volvo, BMW, Mercedes and Subaru refused a selection without it,
-        GM, Honda, Audi, Mopar and Toyota did not). Then back to the homepage, whose CSRF token those
-        endpoints want. Returns the makes endpoint's answer (JSON), where discovery starts."""
+    def _csrf_token(self) -> str:
+        """A CSRF token for the select request, from the site's token endpoint (storefront.TOKEN_JS: why
+        not the page's)."""
+        status, body = self._ajax("the token request", storefront.TOKEN_JS, storefront.TOKEN_PATH)
+        token = storefront.token(body) if status == 200 else None
+        if not token:
+            raise UnrecognisedPage(f"the site's token endpoint answered HTTP {status}: {_said(body)!r}")
+        return token
+
+    def _makes(self) -> str:
+        """The site's makes list (JSON), where discovery starts: a top-level navigation to the makes
+        endpoint, then back to the homepage, from which the picker's lists are requested. On 2026-10-11
+        the lists answered 403 until a session had made that navigation (⚠ not re-checked on the
+        storefront of 2026-12-17: Volvo's answered without it, 2026-12-29)."""
         self._navigate_retrying(self.base_url + storefront.MAKES_PATH)
         makes = self._read(lambda: self._page.inner_text("body"))
         self._navigate_retrying(self.base_url)
-        self._picker_open = True
         return makes
 
     def _select(self, t: Target) -> str:
@@ -718,53 +742,31 @@ class UpdaterV2:
         selection: without one the same URLs list the whole model's parts.
 
         Raises VehicleGone when the site's picker no longer offers the trim and engine, SelectionFailed
-        when it does but the site would not select them, SiteUnavailableError when the answer is a
-        challenge or maintenance page, a server error or no answer at all, and doesn't clear: the site's
-        trouble, as on one of its pages."""
+        when it does but the site would not select them, SiteUnavailableError when the token or select
+        request is answered by a challenge or maintenance page, a server error or nothing, and that
+        doesn't clear."""
         if not (t.trim and t.engine):  # nothing to select with, and no reason to call the vehicle gone
             raise SelectionFailed("the queue row has no trim or engine")
-        site = urlparse(self.base_url).netloc
         form = storefront.select_form(t.year, t.make, t.model, t.trim, t.engine)
-        reopened = False
-        waits = list(FETCH_RETRY_WAITS_S)
-        while True:
-            if not self._picker_open:
-                self._open_picker()
-            token = self._csrf_token()
-            with self.request_auth.acquire(site) as permit:
-                answer = self._read(lambda: self._page.evaluate(
-                    storefront.SELECT_JS, [storefront.SELECT_PATH, form, token]))
-                permit.set_status(answer["status"])
-            status, body = answer["status"], answer["body"]
-            if is_hard_block(status, body):
-                raise Browser403Error(f"vehicle selection blocked by Cloudflare ({status})")
-            if status == 429:
-                raise Browser429Error("vehicle selection answered 429")
-            if status in (401, 403, 419) and not reopened:
-                # The token or the session behind it lapsed (Laravel answers 419): start over once.
-                reopened = True
-                self._picker_open = False
-                continue
-            # Cloudflare challenges this request now and then ("Just a moment...", 403: dev mazda run,
-            # 2026-12-29, the next vehicle's selection went through); a block raises from the check.
-            unavailable = status == 0 or status >= 500 or (status != 200 and self._unavailable(body))
-            if unavailable and waits:  # a flaky request, like a flaky page
-                wait = waits.pop(0)
-                print(f"  vehicle selection answered {status}; retrying in {wait}s", flush=True)
-                time.sleep(wait)
-                continue
-            break
+        # A refusal (403 with an empty body; Laravel answers a lapsed token 419) gets a new token, then a
+        # new session. With a fetched token 1 fresh session in 34 was refused, with two tokens in a row
+        # (Volvo, 2026-12-29; ⚠ cause unknown); with the page's token 8 in 32 were, and stayed refused.
+        for attempt in range(3):
+            status, body = self._ajax("vehicle selection", storefront.SELECT_JS,
+                                      [storefront.SELECT_PATH, form, self._csrf_token()])
+            if status not in (401, 403, 419):
+                break
+            if attempt == 1:
+                print(f"  vehicle selection answered {status} twice; opening a new session", flush=True)
+                self._open_session()
         shown = storefront.selected(body, t.year, t.make, t.model, t.trim, t.engine) if status == 200 else None
         if shown:
             return shown
-        said = " ".join(body[:120].split())
-        if unavailable:
-            raise SiteUnavailableError(f"vehicle selection answered HTTP {status}: {said!r}")
         if status != 200:
-            raise SelectionFailed(f"selecting the vehicle answered HTTP {status}: {said!r}")
-        if not self._listed(t, token):
+            raise SelectionFailed(f"selecting the vehicle answered HTTP {status}: {_said(body)!r}")
+        if not self._listed(t):
             raise VehicleGone("the site's vehicle picker no longer lists this trim and engine")
-        raise SelectionFailed(f"the picker lists the vehicle but selecting it answered {said!r}")
+        raise SelectionFailed(f"the picker lists the vehicle but selecting it answered {_said(body)!r}")
 
     def _unavailable(self, body: str) -> bool:
         """Is this answer the site's challenge or maintenance page, as check_page reads one? Any other
@@ -778,10 +780,10 @@ class UpdaterV2:
             return False
         return False
 
-    def _listed(self, t: Target, token: str) -> bool:
+    def _listed(self, t: Target) -> bool:
         """Does the site's picker still offer t's engine under its trim? What tells a vehicle the site
         dropped or renamed (final: recorded gone) from one it failed to select (retried)."""
-        picker = RecentTreeBuilder(self.base_url, 1, self.request_auth, csrf_token=token)
+        picker = RecentTreeBuilder(self.base_url, 1, self.request_auth)
         engines = picker._fetch_options(
             picker._build_params(Steps.ENGINE, str(t.year), t.make, t.model, t.trim), page=self._page)
         if not isinstance(engines, list):

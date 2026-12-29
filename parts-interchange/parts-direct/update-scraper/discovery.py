@@ -14,9 +14,8 @@ A pass resumes across runs, one model year at a time: each finished year records
 part of 2021 on 2026-12-01: 583 vehicles, none new) and never finished or reached its queue. A year cut
 off part-way is listed again from its start.
 
-The picker's AJAX endpoints answer 403 until the session has made one top-level navigation to the
-makes endpoint (found 2026-10-11), so the pass starts there, then returns to the homepage for the CSRF
-token the picker requires (UpdaterV2._open_picker).
+The pass starts with a top-level navigation to the makes endpoint, for the site's makes, then returns to
+the homepage, from which the picker's lists are requested (UpdaterV2._makes). The lists take no CSRF token.
 
 A vehicle is its year, make, model, trim and engine as the picker names them: that is all the crawl needs
 to select it (storefront.py). The URL queued with it is its model year's page, shared by its trims.
@@ -172,8 +171,7 @@ class Discovery:
                   flush=True)
 
         if todo:
-            makes = oem_makes(config, json.loads(self.u._open_picker()))  # the warm-up the picker needs
-            builder.csrf_token = self.u._csrf_token()
+            makes = oem_makes(config, json.loads(self.u._makes()))
 
         page = self.u._page
         for year in todo:

@@ -299,11 +299,20 @@ in `page_url`. Since then a model year has one set of pages (`/v/{year}/{make}/{
 `…/auto-parts`, a category at `…/{category}`), and they list the parts of whichever vehicle the **session**
 has selected, or of every trim and engine of the model when it has selected none. So:
 - **Select.** The crawl posts the row's year, make, model, trim and engine to `/ajax/vehicle-picker/select`
-  from inside the page, as the site's own picker does (CSRF token from the page). Only a JSON answer that
-  names that same vehicle counts as a selection; a trim the site doesn't have answers HTTP 200 with an HTML
-  page. On some sites the picker's endpoints answer 403 until the session has navigated once to the makes
-  endpoint (✅ 2026-12-28: Volvo, BMW, Mercedes and Subaru refused the selection without it; GM, Honda, Audi,
-  Mopar and Toyota did not), so every session goes there first (`_open_picker`, shared with discovery).
+  from inside the page, as the site's own picker does. Only a JSON answer that names that same vehicle
+  counts as a selection; a trim the site doesn't have answers HTTP 200 with an HTML page.
+- **Token.** The select needs a CSRF token, fetched for each selection from `/ajax/csrf/token`, which is
+  where the site's own script gets its token (`lib/csrf/token-fetcher.js`). Not from the page: pages come
+  from the edge cache with an empty `<meta name="csrf-token">` that the page's script fills in, and the
+  token a page held was refused (HTTP 403, empty body) in 8 of 32 fresh sessions and stayed refused for the
+  session, while a fetched one was refused in 1 of 34 and accepted in both sessions where the page's had
+  just been refused (✅ 2026-12-29: Volvo, Ford, Hyundai, Kia, from a local browser). A refusal gets a new
+  token, then a new session, then fails the vehicle (⚠ the cause of the one refusal with fetched tokens is
+  unknown). ❌ Wrong until 2026-12-29: "Volvo, BMW, Mercedes and Subaru refuse the selection until the
+  session has navigated to the makes endpoint". That was one pass without the navigation and one with; the
+  refusals were the page's token, and Volvo accepted 3 of 5 sessions without the navigation and stayed
+  refused after it in the other 2. The crawl no longer makes it. The picker's lists
+  (`/ajax/vehicle-picker/next`) take no token (✅ Volvo: the same answer with none and with a bogus one).
 - **Check every page.** A vehicle's pages carry a tile naming the selected vehicle
   (`p.selected-vehicle-name` + `p.selected-vehicle-detail`), the same names the select answer gives. A page
   whose tile names another vehicle, or none, is never parsed or cached: the vehicle is selected again and
@@ -484,9 +493,10 @@ env, which the pool overrides).
   the interval, if there is none). A year cut off part-way is listed again from its start, so a site
   whose single year takes longer than a run's window would still never finish. Before this, Audi (14-28
   min per year, 8 years, ~2h20m per run) restarted at 2027 every run and never reached its queue.
-- Picker warm-up: one top-level navigation to `/ajax/vehicle-picker/makes/all` (its JSON is the page
-  body), then the homepage for the CSRF token; picker calls run inside the page. The crawl's vehicle
-  selection needs the same warm-up (§3.6), so it is one method, `UpdaterV2._open_picker`.
+- Discovery starts with one top-level navigation to `/ajax/vehicle-picker/makes/all` (its JSON is the page
+  body, the site's makes), then the homepage; picker calls run inside the page (`UpdaterV2._makes`). On
+  2026-10-11 the picker's lists answered 403 before that navigation (⚠ not re-checked on the storefront of
+  2026-12-17, where Volvo's lists answered without it). The lists take no CSRF token (§3.6).
 - Only the site's own makes (2026-10-13; checked on all 16 sites' `makes/all`): Mopar's picker lists 78
   makes and flags its own with `primary_make` (Chrysler, Dodge, Fiat, Jeep, Ram); the Toyota dealer lists
   18 with no flag, so `discovery.OEM_MAKES` names Toyota and Scion; every other site lists only its own

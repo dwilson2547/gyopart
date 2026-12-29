@@ -18,6 +18,29 @@ from bs4 import BeautifulSoup, SoupStrainer
 
 MAKES_PATH = "/ajax/vehicle-picker/makes/all"
 SELECT_PATH = "/ajax/vehicle-picker/select"
+TOKEN_PATH = "/ajax/csrf/token"
+
+# The select request needs a CSRF token, and the page is not where to read one. Pages come from the
+# site's edge cache with an empty <meta name="csrf-token">, which the page's script fills in from
+# TOKEN_PATH, keeping its token for five minutes. The token a page held was refused (HTTP 403, empty
+# body) in 8 of 32 fresh sessions on 2026-12-29 (Volvo, Ford, Hyundai, Kia), and stayed refused for the
+# session; one fetched from TOKEN_PATH was refused in 1 of 34, and accepted in both sessions where the
+# page's had just been refused. So the token is fetched for each selection, as the site's script fetches its own
+# (lib/csrf/token-fetcher.js: GET, no-store, Accept JSON; the answer is {"token", "session_scope"}).
+# The picker's lists (GET /ajax/vehicle-picker/next) take no token: Volvo answered the same with none
+# and with a bogus one, 2026-12-29.
+TOKEN_JS = """async (path) => {
+    try {
+        const r = await fetch(`${path}?_=${Date.now()}`, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: {'Accept': 'application/json'},
+        });
+        return {status: r.status, body: await r.text()};
+    } catch (e) {
+        return {status: 0, body: String(e)};
+    }
+}"""
 
 # In-page, so the request carries the session's cookies and the browser's TLS fingerprint. A fetch that
 # never gets an answer (dropped connection) comes back as status 0.
@@ -39,8 +62,6 @@ SELECT_JS = """async ([path, form, csrf]) => {
         return {status: 0, body: String(e)};
     }
 }"""
-
-CSRF_JS = "() => document.querySelector('meta[name=\"csrf-token\"]')?.content || null"
 
 # On every vehicle's parts page, also one with nothing to sell (it lists accessory or aftermarket
 # categories only; GM 2027 Sierra 1500 AT4 diesel, checked 2026-12-28).
@@ -87,6 +108,15 @@ def page_key(url: str, trim: str, engine: str) -> str:
     """The webcache key of a page whose content depends on the selected vehicle. A fragment, so the key
     stays the page's URL to anything that reads it as one."""
     return f"{url}#{trim}--{engine}"
+
+
+def token(body: str) -> Optional[str]:
+    """The CSRF token in the token endpoint's answer; None when it holds none."""
+    try:
+        found = json.loads(body).get("token")
+    except (ValueError, AttributeError):
+        return None
+    return found if isinstance(found, str) and found else None
 
 
 def select_form(year, make: str, model: str, trim: str, engine: str) -> dict:

@@ -146,7 +146,6 @@ class FakeConn:
 class FakeBuilder:
     """One make (Nissan), one model per year, two trims, one engine; records the years it was asked for."""
     current_year = 2026
-    csrf_token = None
     years_fetched = []
 
     def __init__(self, *_a, years_to_refresh, **_k):
@@ -173,14 +172,11 @@ class FakeUpdater:
 
     def __init__(self, discovery_years=1):
         self.discovery_years = discovery_years
-        self.picker_opened = 0
+        self.makes_read = 0
 
-    def _open_picker(self):
-        self.picker_opened += 1
+    def _makes(self):
+        self.makes_read += 1
         return '[{"ui": "Nissan", "url": "nissan", "start_year": 1990, "end_year": 2027}]'
-
-    def _csrf_token(self):
-        return "token"
 
 
 def run_discovery(monkeypatch, cur, discovery_years=1, out_of_time=lambda: False):
@@ -235,7 +231,7 @@ def test_discovery_with_every_year_listed_records_the_pass_without_the_site(monk
     cur = FakeCursor(listed=["nissan:discovery:2027", "nissan:discovery:2026"])
     _, u, complete = run_discovery(monkeypatch, cur)
     assert complete is True
-    assert u.picker_opened == 0 and FakeBuilder.years_fetched == []
+    assert u.makes_read == 0 and FakeBuilder.years_fetched == []
     assert cur.runs_recorded() == ["nissan:discovery"]
 
 

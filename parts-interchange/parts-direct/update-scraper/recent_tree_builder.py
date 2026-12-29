@@ -127,8 +127,8 @@ class RecentTreeBuilder:
         return tree
 
     def _fetch_options(self, params: dict, session: requests.Session = None, page: "Page | None" = None, retries: int = 0) -> list:
-        """GET /ajax/vehicle-picker/next with params as query string.
-        The endpoint is GET-only and requires X-CSRF-TOKEN from the page meta tag."""
+        """GET /ajax/vehicle-picker/next with params as query string. The endpoint is GET-only and takes
+        no CSRF token (storefront.py). `page`: request from inside that tab; `session` is v1's path."""
         should_retry = False
         result_data = None
 
@@ -136,19 +136,17 @@ class RecentTreeBuilder:
             try:
                 if page:
                     result = page.evaluate(
-                        """async ([url, params, csrf]) => {
+                        """async ([url, params]) => {
                             const qs = new URLSearchParams(params);
-                            const headers = {'X-Requested-With': 'XMLHttpRequest'};
-                            if (csrf) headers['X-CSRF-TOKEN'] = csrf;
                             const r = await fetch(`${url}?${qs}`, {
                                 method: 'GET',
                                 credentials: 'include',
-                                headers,
+                                headers: {'X-Requested-With': 'XMLHttpRequest'},
                             });
                             const body = await r.text();
                             return {status: r.status, body};
                         }""",
-                        [self.PICKER_AJAX_URL, params, self.csrf_token],
+                        [self.PICKER_AJAX_URL, params],
                     )
                     permit.set_status(result["status"])
                     if result["status"] != 200:

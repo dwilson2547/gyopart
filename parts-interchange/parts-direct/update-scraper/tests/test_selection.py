@@ -2,6 +2,7 @@
 No browser, network or database. The pages in fixtures/ and SELECT_OK are the site's own answers for one
 vehicle, GM's 2026 Sierra 1500 SLE 5.3L V8, saved 2026-12-28."""
 import contextlib
+import json
 import os
 
 import pytest
@@ -98,18 +99,21 @@ class Auth:
 
 
 class Page:
-    """The tab: on the site, with a CSRF token, answering select requests from `answers` in turn."""
+    """The tab, on a page of the site. Token requests are answered from `tokens` in turn (a token, or a
+    whole answer; the last one repeats), select requests from `answers`."""
 
     def __init__(self, answers, tokens=("token",), url=GM + "/oem-parts/gm-control-valve-12745931"):
         self.answers, self.tokens, self.url = list(answers), list(tokens), url
-        self.posts = []
+        self.posts, self.token_requests = [], []
 
     def inner_text(self, _selector):
         return '[{"ui": "GMC", "url": "gmc"}]'
 
     def evaluate(self, js, arg=None):
-        if js == storefront.CSRF_JS:
-            return self.tokens.pop(0) if len(self.tokens) > 1 else self.tokens[0]
+        if js == storefront.TOKEN_JS:
+            self.token_requests.append(arg)
+            token = self.tokens.pop(0) if len(self.tokens) > 1 else self.tokens[0]
+            return token if isinstance(token, dict) else answer(200, json.dumps({"token": token, "session_scope": "s"}))
         assert js == storefront.SELECT_JS
         self.posts.append(arg)
         return self.answers.pop(0)
@@ -122,17 +126,16 @@ def answer(status, body=""):
 MAKES = GM + "/ajax/vehicle-picker/makes/all"
 
 
-def selector(monkeypatch, answers, listed=None, picker_open=True, **page):
-    """An UpdaterV2 on a Page, in a session that has opened the picker unless told otherwise; the site's
-    picker lists `listed` as the trim's engines."""
+def selector(monkeypatch, answers, listed=None, **page):
+    """An UpdaterV2 on a Page; the site's picker lists `listed` as the trim's engines."""
     u = object.__new__(UpdaterV2)
     u.base_url = GM
     u.parser = CachedParser(GM)
     u.request_auth = Auth()
-    u._picker_open = picker_open
     u._page = Page(answers, **page)
-    u.navigated, u.slept, u.picker_asked = [], [], []
+    u.navigated, u.slept, u.picker_asked, u.sessions_opened = [], [], [], []
     u._navigate_retrying = lambda url: u.navigated.append(url)
+    u._open_session = lambda: u.sessions_opened.append(len(u._page.posts))
     monkeypatch.setattr(scraper_v2.time, "sleep", u.slept.append)
 
     class Picker:
@@ -155,7 +158,26 @@ def test_selecting_a_vehicle_posts_it_as_the_sites_picker_does(monkeypatch):
     path, form, token = u._page.posts[0]
     assert path == "/ajax/vehicle-picker/select" and token == "token"
     assert form["trim"] == "sle" and form["engine"] == "5-3l-v8-gas" and form["path"] == "/v/2026/gmc/sierra-1500"
-    assert u.request_auth.statuses == [200] and u.navigated == [] and u.picker_asked == []
+    assert u.request_auth.statuses == [200, 200]  # the token request and the selection, a permit each
+    assert u.navigated == [] and u.picker_asked == []
+
+
+def test_the_token_is_fetched_from_the_sites_token_endpoint_for_each_selection(monkeypatch):
+    # Not read from the page: the token a page held was refused in 2 of 6 fresh Volvo sessions, and one
+    # fetched from the endpoint accepted in both (2026-12-29).
+    u = selector(monkeypatch, [answer(200, SELECT_OK), answer(200, SELECT_OK)], tokens=("first", "second"))
+    assert u._select(SLE) == SHOWN and u._select(SLE) == SHOWN
+    assert u._page.token_requests == ["/ajax/csrf/token"] * 2
+    assert [post[2] for post in u._page.posts] == ["first", "second"] and u.navigated == []
+
+
+@pytest.mark.parametrize("body,token", [
+    ('{"session_scope":"scope-1","token":"made-up"}', "made-up"),
+    ('{"session_scope":"scope-1"}', None), ('{"token":""}', None), ('{"token":5}', None), ("[]", None),
+    ("<html>Just a moment...</html>", None), ("", None),
+])
+def test_the_token_in_the_token_endpoints_answer(body, token):
+    assert storefront.token(body) == token
 
 
 def test_a_vehicle_the_picker_no_longer_lists_is_gone(monkeypatch):
@@ -183,31 +205,33 @@ def test_a_picker_that_answers_nonsense_decides_nothing(monkeypatch):
         u._select(SLE)
 
 
-def test_a_new_session_opens_the_picker_before_its_first_selection(monkeypatch):
-    # Volvo, BMW, Mercedes and Subaru answered the selection 403 without it (2026-12-28).
-    u = selector(monkeypatch, [answer(200, SELECT_OK), answer(200, SELECT_OK)], picker_open=False)
-    assert u._select(SLE) == SHOWN and u.navigated == [MAKES, GM]
-    assert u._select(SLE) == SHOWN and u.navigated == [MAKES, GM]  # once a session
+def test_the_makes_list_is_a_navigation_to_the_makes_endpoint_and_back_home(monkeypatch):
+    u = selector(monkeypatch, [])
+    assert u._makes() == '[{"ui": "GMC", "url": "gmc"}]' and u.navigated == [MAKES, GM]
 
 
-def test_opening_the_picker_returns_the_sites_makes(monkeypatch):
-    u = selector(monkeypatch, [], picker_open=False)
-    assert u._open_picker() == '[{"ui": "GMC", "url": "gmc"}]' and u._picker_open
-
-
-def test_a_refused_selection_opens_the_picker_again_once(monkeypatch):
-    # An expired token or session (Laravel answers 419), or a picker the session may no longer use (403).
+def test_a_refused_selection_is_tried_once_more_with_a_new_token(monkeypatch):
+    # Laravel answers an expired token 419; the site answered the page's token 403 with an empty body.
     for refusal in (419, 403):
-        u = selector(monkeypatch, [answer(refusal, "Page Expired"), answer(200, SELECT_OK)], tokens=("old", "new"))
+        u = selector(monkeypatch, [answer(refusal), answer(200, SELECT_OK)], tokens=("old", "new"))
         assert u._select(SLE) == SHOWN
-        assert u.navigated == [MAKES, GM] and [post[2] for post in u._page.posts] == ["old", "new"]
+        assert [post[2] for post in u._page.posts] == ["old", "new"] and u.navigated == []
+        assert u.sessions_opened == []
 
 
-def test_a_selection_refused_twice_fails_the_vehicle(monkeypatch):
-    u = selector(monkeypatch, [answer(419, "Page Expired"), answer(419, "Page Expired")])
+def test_a_selection_refused_with_two_tokens_gets_a_new_session(monkeypatch):
+    # One fresh Volvo session in 34 refused two fetched tokens in a row (2026-12-29); new sessions are
+    # accepted far more often than not, and a refused one fails every vehicle after it.
+    u = selector(monkeypatch, [answer(403), answer(403), answer(200, SELECT_OK)], tokens=("a", "b", "c"))
+    assert u._select(SLE) == SHOWN
+    assert u.sessions_opened == [2] and [post[2] for post in u._page.posts] == ["a", "b", "c"]
+
+
+def test_a_selection_still_refused_in_a_new_session_fails_the_vehicle(monkeypatch):
+    u = selector(monkeypatch, [answer(419, "Page Expired")] * 3)
     with pytest.raises(SelectionFailed, match="HTTP 419"):
         u._select(SLE)
-    assert u.navigated == [MAKES, GM] and u.picker_asked == []  # never asked whether it is gone
+    assert len(u._page.posts) == 3 and u.sessions_opened == [2] and u.picker_asked == []  # never asked whether it is gone
 
 
 def test_a_row_without_a_trim_or_engine_fails_and_is_never_called_gone(monkeypatch):
@@ -215,7 +239,7 @@ def test_a_row_without_a_trim_or_engine_fails_and_is_never_called_gone(monkeypat
         u = selector(monkeypatch, [])
         with pytest.raises(SelectionFailed, match="no trim or engine"):
             u._select(Target(1, 1, "2026", "gmc", "sierra-1500", trim, engine, None))
-        assert u._page.posts == [] and u.picker_asked == []
+        assert u._page.posts == [] and u._page.token_requests == [] and u.picker_asked == []
 
 
 def test_a_flaky_select_request_is_retried_like_a_flaky_page(monkeypatch):
@@ -229,14 +253,14 @@ CHALLENGE = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</ti
 
 def test_a_challenged_selection_is_tried_again_and_goes_through(monkeypatch):
     # Dev mazda run, 2026-12-29: one selection answered Cloudflare's challenge page, the next vehicle's
-    # went through. The first refusal opens the picker again; after that it is a flaky request.
-    u = selector(monkeypatch, [answer(403, CHALLENGE), answer(403, CHALLENGE), answer(200, SELECT_OK)])
+    # went through.
+    u = selector(monkeypatch, [answer(403, CHALLENGE), answer(200, SELECT_OK)])
     assert u._select(SLE) == SHOWN
-    assert u.navigated == [MAKES, GM] and u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S[:1])
+    assert u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S[:1]) and len(u._page.token_requests) == 1
 
 
 def test_a_challenge_that_does_not_clear_is_the_sites_trouble_not_the_vehicles(monkeypatch):
-    u = selector(monkeypatch, [answer(403, CHALLENGE)] * 4)
+    u = selector(monkeypatch, [answer(403, CHALLENGE)] * 3)
     with pytest.raises(SiteUnavailableError, match="Just a moment"):
         u._select(SLE)
     assert u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S) and u.picker_asked == []
@@ -254,7 +278,7 @@ def test_a_plain_refusal_page_fails_the_vehicle_and_is_not_raised_as_a_block(mon
     # check_page reads "403 Forbidden" in a title as a block and raises: that would cost a site check a
     # vehicle. Cloudflare's own block page is caught before it (the next test).
     forbidden = answer(403, "<html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1></body></html>")
-    u = selector(monkeypatch, [forbidden, forbidden])
+    u = selector(monkeypatch, [forbidden] * 3)
     with pytest.raises(SelectionFailed, match="HTTP 403"):
         u._select(SLE)
     assert u.slept == []
@@ -268,16 +292,29 @@ def test_a_block_or_a_429_on_the_select_request_is_the_runs_not_the_vehicles(mon
         selector(monkeypatch, [answer(429)])._select(SLE)
 
 
-def test_the_token_comes_from_the_homepage_when_the_tab_is_elsewhere(monkeypatch):
+def test_the_requests_are_made_from_the_homepage_when_the_tab_is_elsewhere(monkeypatch):
     u = selector(monkeypatch, [answer(200, SELECT_OK)], url="about:blank")
     u._navigate_retrying = lambda url: u.navigated.append(url) or setattr(u._page, "url", url)
     assert u._select(SLE) == SHOWN and u.navigated == [GM]
 
 
-def test_a_site_without_a_csrf_token_is_a_page_we_cannot_read(monkeypatch):
-    u = selector(monkeypatch, [], tokens=(None,))
-    with pytest.raises(UnrecognisedPage, match="no CSRF token"):
+@pytest.mark.parametrize("said", [answer(200, '{"session_scope":"s"}'), answer(404, "Not Found"), answer(403)])
+def test_a_token_endpoint_that_gives_no_token_is_a_site_we_cannot_read(monkeypatch, said):
+    u = selector(monkeypatch, [], tokens=(said,))
+    with pytest.raises(UnrecognisedPage, match="token endpoint answered HTTP"):
         u._select(SLE)
+    assert u._page.posts == []
+
+
+def test_a_token_request_is_retried_and_classified_like_the_selection(monkeypatch):
+    u = selector(monkeypatch, [answer(200, SELECT_OK)], tokens=(answer(403, CHALLENGE), answer(0, "TypeError"), "token"))
+    assert u._select(SLE) == SHOWN and u.slept == list(scraper_v2.FETCH_RETRY_WAITS_S)
+    down = selector(monkeypatch, [], tokens=(answer(503),))
+    with pytest.raises(SiteUnavailableError, match="the token request answered HTTP 503"):
+        down._select(SLE)
+    blocked = selector(monkeypatch, [], tokens=(answer(403, "<title>Attention Required! | Cloudflare</title>"),))
+    with pytest.raises(Browser403Error):
+        blocked._select(SLE)
 
 
 # ── what get_page keeps ───────────────────────────────────────────────────────────────────────
