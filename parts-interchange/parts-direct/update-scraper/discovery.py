@@ -16,7 +16,7 @@ off part-way is listed again from its start.
 
 The picker's AJAX endpoints answer 403 until the session has made one top-level navigation to the
 makes endpoint (found 2026-10-11), so the pass starts there, then returns to the homepage for the CSRF
-token the picker requires.
+token the picker requires (UpdaterV2._open_picker).
 
 A vehicle is its year, make, model, trim and engine as the picker names them: that is all the crawl needs
 to select it (storefront.py). The URL queued with it is its model year's page, shared by its trims.
@@ -172,11 +172,8 @@ class Discovery:
                   flush=True)
 
         if todo:
-            # Warm-up: a top-level navigation to the makes endpoint (its JSON is the page body).
-            self.u._navigate(builder.ALL_MAKES_URL)
-            makes = oem_makes(config, json.loads(self.u._read(lambda: self.u._page.inner_text("body"))))
-            self.u._navigate(base)
-            builder.csrf_token = self.u._read(lambda: self.u._page.evaluate(storefront.CSRF_JS))
+            makes = oem_makes(config, json.loads(self.u._open_picker()))  # the warm-up the picker needs
+            builder.csrf_token = self.u._csrf_token()
 
         page = self.u._page
         for year in todo:

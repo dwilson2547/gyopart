@@ -16,6 +16,7 @@ from typing import Optional
 
 from bs4 import BeautifulSoup, SoupStrainer
 
+MAKES_PATH = "/ajax/vehicle-picker/makes/all"
 SELECT_PATH = "/ajax/vehicle-picker/select"
 
 # In-page, so the request carries the session's cookies and the browser's TLS fingerprint. A fetch that

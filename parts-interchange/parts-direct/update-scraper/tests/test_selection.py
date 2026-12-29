@@ -103,6 +103,9 @@ class Page:
         self.answers, self.tokens, self.url = list(answers), list(tokens), url
         self.posts = []
 
+    def inner_text(self, _selector):
+        return '[{"ui": "GMC", "url": "gmc"}]'
+
     def evaluate(self, js, arg=None):
         if js == storefront.CSRF_JS:
             return self.tokens.pop(0) if len(self.tokens) > 1 else self.tokens[0]
@@ -115,11 +118,16 @@ def answer(status, body=""):
     return {"status": status, "body": body}
 
 
-def selector(monkeypatch, answers, listed=None, **page):
-    """An UpdaterV2 on a Page; the site's picker lists `listed` as the trim's engines."""
+MAKES = GM + "/ajax/vehicle-picker/makes/all"
+
+
+def selector(monkeypatch, answers, listed=None, picker_open=True, **page):
+    """An UpdaterV2 on a Page, in a session that has opened the picker unless told otherwise; the site's
+    picker lists `listed` as the trim's engines."""
     u = object.__new__(UpdaterV2)
     u.base_url = GM
     u.request_auth = Auth()
+    u._picker_open = picker_open
     u._page = Page(answers, **page)
     u.navigated, u.slept, u.picker_asked = [], [], []
     u._navigate_retrying = lambda url: u.navigated.append(url)
@@ -173,17 +181,31 @@ def test_a_picker_that_answers_nonsense_decides_nothing(monkeypatch):
         u._select(SLE)
 
 
-def test_an_expired_token_is_renewed_once(monkeypatch):
-    u = selector(monkeypatch, [answer(419, "Page Expired"), answer(200, SELECT_OK)], tokens=("old", "new"))
-    assert u._select(SLE) == SHOWN
-    assert u.navigated == [GM] and [post[2] for post in u._page.posts] == ["old", "new"]
+def test_a_new_session_opens_the_picker_before_its_first_selection(monkeypatch):
+    # Volvo, BMW, Mercedes and Subaru answered the selection 403 without it (2026-12-28).
+    u = selector(monkeypatch, [answer(200, SELECT_OK), answer(200, SELECT_OK)], picker_open=False)
+    assert u._select(SLE) == SHOWN and u.navigated == [MAKES, GM]
+    assert u._select(SLE) == SHOWN and u.navigated == [MAKES, GM]  # once a session
 
 
-def test_a_token_refused_twice_fails_the_vehicle(monkeypatch):
+def test_opening_the_picker_returns_the_sites_makes(monkeypatch):
+    u = selector(monkeypatch, [], picker_open=False)
+    assert u._open_picker() == '[{"ui": "GMC", "url": "gmc"}]' and u._picker_open
+
+
+def test_a_refused_selection_opens_the_picker_again_once(monkeypatch):
+    # An expired token or session (Laravel answers 419), or a picker the session may no longer use (403).
+    for refusal in (419, 403):
+        u = selector(monkeypatch, [answer(refusal, "Page Expired"), answer(200, SELECT_OK)], tokens=("old", "new"))
+        assert u._select(SLE) == SHOWN
+        assert u.navigated == [MAKES, GM] and [post[2] for post in u._page.posts] == ["old", "new"]
+
+
+def test_a_selection_refused_twice_fails_the_vehicle(monkeypatch):
     u = selector(monkeypatch, [answer(419, "Page Expired"), answer(419, "Page Expired")])
     with pytest.raises(SelectionFailed, match="HTTP 419"):
         u._select(SLE)
-    assert u.navigated == [GM] and u.picker_asked == []  # never asked whether it is gone
+    assert u.navigated == [MAKES, GM] and u.picker_asked == []  # never asked whether it is gone
 
 
 def test_a_flaky_select_request_is_retried_like_a_flaky_page(monkeypatch):

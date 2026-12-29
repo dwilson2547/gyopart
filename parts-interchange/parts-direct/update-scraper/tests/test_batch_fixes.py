@@ -146,7 +146,6 @@ class FakeConn:
 
 class FakeBuilder:
     """One make (Nissan), one model per year, two trims, one engine; records the years it was asked for."""
-    ALL_MAKES_URL = "https://example.test/ajax/vehicle-picker/makes/all"
     current_year = 2026
     csrf_token = None
     years_fetched = []
@@ -167,29 +166,22 @@ class FakeBuilder:
         return [{"ui": "1.6L", "url": "1-6l"}]
 
 
-class FakePage:
-    def inner_text(self, _sel):
-        return '[{"ui": "Nissan", "url": "nissan", "start_year": 1990, "end_year": 2027}]'
-
-    def evaluate(self, _js):
-        return None
-
-
 class FakeUpdater:
     base_url = "https://example.test"
     config_name = "nissan"
     request_auth = None
+    _page = None
 
     def __init__(self, discovery_years=1):
         self.discovery_years = discovery_years
-        self.navigated = []
-        self._page = FakePage()
+        self.picker_opened = 0
 
-    def _navigate(self, url):
-        self.navigated.append(url)
+    def _open_picker(self):
+        self.picker_opened += 1
+        return '[{"ui": "Nissan", "url": "nissan", "start_year": 1990, "end_year": 2027}]'
 
-    def _read(self, fn):
-        return fn()
+    def _csrf_token(self):
+        return "token"
 
 
 def run_discovery(monkeypatch, cur, discovery_years=1, out_of_time=lambda: False):
@@ -244,7 +236,7 @@ def test_discovery_with_every_year_listed_records_the_pass_without_the_site(monk
     cur = FakeCursor(listed=["nissan:discovery:2027", "nissan:discovery:2026"])
     _, u, complete = run_discovery(monkeypatch, cur)
     assert complete is True
-    assert u.navigated == [] and FakeBuilder.years_fetched == []
+    assert u.picker_opened == 0 and FakeBuilder.years_fetched == []
     assert cur.runs_recorded() == ["nissan:discovery"]
 
 

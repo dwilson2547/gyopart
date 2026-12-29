@@ -443,6 +443,7 @@ class UpdaterV2:
         self._context: "BrowserContext | None" = None
         self._reconnects = 0
         self._page: "Page | None" = None
+        self._picker_open = False
         self._page_navigations = 0
         self._page_crashes = 0
         self._failed_fetches_in_row = 0
@@ -518,6 +519,7 @@ class UpdaterV2:
         # patches; on a current Chromium that mismatch is what got challenged (2026-10-11), while the
         # unmodified headed browser passed.
         self._context = self._browser.new_context(viewport=None, locale="en-US")
+        self._picker_open = False
         self._page = None
         self._new_page()
         # Homepage first: clears Cloudflare once for the whole session.
@@ -688,6 +690,18 @@ class UpdaterV2:
                     return token
         raise UnrecognisedPage("no CSRF token on the homepage (markup changed?)")
 
+    def _open_picker(self) -> str:
+        """Let the session use the site's vehicle-picker endpoints (its lists and the selection): on some
+        sites they answer 403 until the session has made one top-level navigation to the makes endpoint
+        (found 2026-10-11; on 2026-12-28 Volvo, BMW, Mercedes and Subaru refused a selection without it,
+        GM, Honda, Audi, Mopar and Toyota did not). Then back to the homepage, whose CSRF token those
+        endpoints want. Returns the makes endpoint's answer (JSON), where discovery starts."""
+        self._navigate_retrying(self.base_url + storefront.MAKES_PATH)
+        makes = self._read(lambda: self._page.inner_text("body"))
+        self._navigate_retrying(self.base_url)
+        self._picker_open = True
+        return makes
+
     def _select(self, t: Target) -> str:
         """Make t the session's selected vehicle, as the site's own picker does, and return what its pages
         then show in their tile (storefront.selected). Every page of a vehicle is read under its
@@ -697,9 +711,11 @@ class UpdaterV2:
         when it does but the site would not select them."""
         site = urlparse(self.base_url).netloc
         form = storefront.select_form(t.year, t.make, t.model, t.trim, t.engine)
-        token_renewed = False
+        reopened = False
         waits = list(FETCH_RETRY_WAITS_S)
         while True:
+            if not self._picker_open:
+                self._open_picker()
             token = self._csrf_token()
             with self.request_auth.acquire(site) as permit:
                 answer = self._read(lambda: self._page.evaluate(
@@ -710,10 +726,10 @@ class UpdaterV2:
                 raise Browser403Error(f"vehicle selection blocked by Cloudflare ({status})")
             if status == 429:
                 raise Browser429Error("vehicle selection answered 429")
-            if status in (401, 403, 419) and not token_renewed:
-                # The token or the session behind it lapsed (Laravel answers 419): take a new one.
-                token_renewed = True
-                self._navigate_retrying(self.base_url)
+            if status in (401, 403, 419) and not reopened:
+                # The token or the session behind it lapsed (Laravel answers 419): start over once.
+                reopened = True
+                self._picker_open = False
                 continue
             if (status == 0 or status >= 500) and waits:  # a flaky request, like a flaky page
                 wait = waits.pop(0)
