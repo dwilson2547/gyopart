@@ -112,7 +112,7 @@ From a browser on the home connection (a few dozen requests) and from the scrape
 
 ## Fix
 
-gyopart `dev`, `8308ef3` to `3919c84` (`parts-interchange/parts-direct/update-scraper/`; design in its
+gyopart `dev`, `8308ef3` to `c3fe258` (`parts-interchange/parts-direct/update-scraper/`; design in its
 `docs/design-v2.md` §3.4 and §3.6):
 
 - **`storefront.py` (new): how the site addresses a vehicle.** The crawl selects the vehicle in its session
@@ -123,7 +123,8 @@ gyopart `dev`, `8308ef3` to `3919c84` (`parts-interchange/parts-direct/update-sc
 - **A refused token or select request** gets a new token five seconds later, then a new session, then
   fails the vehicle. After two new sessions that did not cure a refusal the run opens no more for this.
 - **A site check the deadline cuts short decides nothing:** the vehicle that caused it is handed back, and
-  a streak it was checking is put back in the queue rather than left gone or empty.
+  the gone and empty rows it was checking go back to `pending` rather than staying final. Failed rows keep
+  their backoff.
 - **Every vehicle page is checked before it is parsed or cached:** its tile must name the selected
   vehicle. Otherwise the vehicle is selected again and the page read once more; still wrong fails the
   vehicle (`WrongVehicle`). This is what stops model-wide pages being stored as one vehicle's, and it is
@@ -201,7 +202,7 @@ that day were sampled by the first pass only.
 
 ## Verification
 
-- **Unit tests** (python 3.12, the scraper's requirements, a throwaway Postgres 16): 243 pass. 4 fail, and
+- **Unit tests** (python 3.12, the scraper's requirements, a throwaway Postgres 16): 244 pass. 4 fail, and
   fail the same way on the commit this work started from: `tests/test_image_sizes.py` (3) and
   `tests/test_writer_limits.py` (1) write `image.content_hash`, which the test schema from the pinned
   `dwilson-parts-interchange-common==0.3.0` lacks. Not part of this change.
@@ -231,7 +232,8 @@ that day were sampled by the first pass only.
     three different session cookies during the first page; in none did the cookie change after the wait.
     The first page was already answered in 34 of them and took 3 s more once (Mercedes).
   - GM, two made-up tokens forced in front of a real one: 403, 403 five seconds later, a new session
-    opened, selected in it.
+    opened, selected in it. Repeated after each of the two review rounds that changed this path, with a
+    fresh session on six to eight sites each time (all selected at the first try).
 - **In the dev cluster** (`gyopart-dev`, the dev Scraper's image, through the VPN proxy pool, each a manual
   run launched by the operator):
   - Mazda, 2026-12-29 04:59 UTC, image `0a2c52cd…` (`5d3f3a0`): the first vehicle (2025 CX-50 Hybrid
@@ -251,19 +253,20 @@ that day were sampled by the first pass only.
     Sport SE, set back to `pending` for this) was written: 1,498 parts, 312 diagrams, 34 new part pages,
     177 images; exit 0, recorded Succeeded with 1 item. The row held 1,591 parts and 276 diagrams from
     the static import; its three sibling trims hold 1,601 to 1,635.
-  - Alfa, 06:47 UTC, image `f1567049…` (`3919c84`, the code as it stands): one more vehicle set back to
-    `pending` (2026 Tonale Sprint) was written with 1,242 parts and 120 diagrams; exit 0, recorded
-    Succeeded with 1 item.
-  - The pages these three runs stored name their own vehicle: a sample of 13 of each vehicle's 121 to
-    343 pages in the dev page cache shows "Veloce 2.0L L4 - Gas", "Sprint 2.0L L4 - Gas" and "Sport SE
-    2.0L L4 - Gas". The Sprint and the Veloce hold the same 1,242 parts; they held 1,253 each from the old
-    storefront, so two trims with equal catalogues is not new.
+  - Alfa, 06:47 UTC, image `f1567049…` (`3919c84`): one more vehicle set back to `pending` (2026 Tonale
+    Sprint) was written with 1,242 parts and 120 diagrams; exit 0, recorded Succeeded with 1 item.
+  - Alfa, 07:18 UTC, image `35397230…` (`c3fe258`, the code as it stands): the third Tonale trim (Sport
+    Speciale) was written with 1,241 parts and 120 diagrams; exit 0, recorded Succeeded with 1 item.
+  - The pages of the first three vehicles name their own vehicle: a sample of 13 of each one's 121 to 343
+    pages in the dev page cache shows "Veloce 2.0L L4 - Gas", "Sprint 2.0L L4 - Gas" and "Sport SE 2.0L L4
+    - Gas". The selection changes what is read: the Sprint and the Veloce hold the same 1,242 parts (they
+    held 1,253 each from the old storefront), and the Sport Speciale's 1,241 share 1,110 with them.
   - Not run in the cluster: a vehicle with nothing to sell, a gone vehicle, and a run that fails its
     site check. Those were exercised from the local browser and in unit tests.
-- **Reviews:** four correctness passes and a quality pass over the branch; what they changed is in the
-  commit messages of `239e128`, `d1b4db1`, `5d3f3a0`, `f4fa6f5` and the commit after it. The second pass
-  found eight problems, the third five and the fourth six, most of them in what was added after the pass
-  before. The last change has had no review of its own. One finding of the first pass was left: a picker answer that is not
+- **Reviews:** five correctness passes and a quality pass over the branch; what they changed is in the
+  commit messages of `239e128`, `d1b4db1`, `5d3f3a0`, `f4fa6f5`, `3919c84` and `c3fe258`. The second pass
+  found eight problems, the third five, the fourth six and the fifth four, most of them in what was added
+  after the pass before. The last change (`c3fe258`) has had no review of its own. One finding of the first pass was left: a picker answer that is not
   a list fails the vehicle rather than calling it gone (seen live on GM only: a missing trim answers `[]`).
 
 ## Not done
