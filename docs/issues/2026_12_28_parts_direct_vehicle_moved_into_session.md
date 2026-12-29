@@ -382,6 +382,8 @@ request), and whether five runs at once make it worse.
   until resumed or until the image changes. 49 vehicles were written in the first 11 hours, with about
   6,850 queued. Options not tried: an egress Cloudflare trusts more than these VPN addresses, fewer runs at
   once, a slower pace per exit.
+  **Owner's decision, 2026-12-29:** the ten stay Suspended while the owner looks into other ways past the
+  challenge. Do not resume them before that is settled.
 - **A run that writes vehicles and is then stopped by a challenge counts as a failed attempt**, the same as
   one that read nothing. With challenges this frequent that suspends jobs that are making progress.
   Whether such a run should end as a success is not decided.
