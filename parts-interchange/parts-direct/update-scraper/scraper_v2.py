@@ -1,8 +1,9 @@
 """Update scraper v2 (docs/design-v2.md): DB as state, one browser session per run.
 
 A run: VPN check → one stealth browser context → claim a vehicle from scrape_target → crawl it
-(categories → diagrams → part pages, through webcache/imgcache, permits from request-auth) → write it in
-one transaction → pause → next, until the deadline, the queue is empty, or a stop condition.
+(select it in the session → categories → diagrams → part pages, through webcache/imgcache, permits from
+request-auth) → write it in one transaction → pause → next, until the deadline, the queue is empty, or a
+stop condition. How the site addresses a vehicle is in storefront.py.
 
 Stop conditions raise RunStopped with an exit code for scrape-job-manager:
   75 transient — site unavailable (maintenance / challenge that doesn't clear / several pages in a row
@@ -10,7 +11,8 @@ Stop conditions raise RunStopped with an exit code for scrape-job-manager:
   65 blocked/broken — 403/429, the site moved, or the site changed (markup or URLs)
 Trouble met on one vehicle's pages, and streaks of failed / gone / empty vehicles, first check the site
 against its homepage and a vehicle known to have parts (_site_check): if those read normally the rows are
-the problem, so they are recorded and the run goes on; only a site that fails the check stops the run.
+the problem, so they are recorded and the run goes on; only a site that fails the check stops the run. A
+run that ends with such vehicles still unexplained checks the site before it reports success.
 """
 from __future__ import annotations
 
@@ -18,7 +20,6 @@ import io
 import mimetypes
 import os
 import random
-import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -30,7 +31,6 @@ import blake3
 import psycopg2
 import requests
 from bootstrap import ensure_singlethreaded_src_path
-from bs4 import BeautifulSoup
 
 ensure_singlethreaded_src_path()
 
@@ -38,13 +38,15 @@ from cache_client import WebCacheClient  # noqa: E402
 from request_auth_client import RequestAuthClient  # noqa: E402
 from utils.CachedParser import CachedParser  # noqa: E402
 from utils.Configs import Configs  # noqa: E402
-from utils.Constants import PageType  # noqa: E402
+from utils.Constants import PageType, Steps  # noqa: E402
 from utils.Exceptions import (  # noqa: E402
     Browser403Error, Browser429Error, InternetDownError, PageRetrievalError, SiteUnavailableError,
 )
 
+import storefront  # noqa: E402
 import vpn  # noqa: E402
 import work_queue as q  # noqa: E402
+from recent_tree_builder import RecentTreeBuilder, is_hard_block  # noqa: E402
 from writer import ScrapedVehicle, Target, write_vehicle  # noqa: E402
 
 if TYPE_CHECKING:
@@ -53,7 +55,7 @@ if TYPE_CHECKING:
 # Streaks of vehicles since the last one written with parts, by what happened to them (FailureStreaks).
 # Reaching one checks the site (_site_check); passing doubles that streak's limit for the rest of the run.
 MAX_CONSECUTIVE_FAILURES = 5
-# Gone vehicles (page gone or leading elsewhere) have a longer streak: a stale batch of renamed slugs is
+# Gone vehicles (the site no longer lists them) have a longer streak: a stale batch of renamed slugs is
 # normal queue debris (17 in one Volvo run, 2026-12-10), while dozens in a row may mean the site changed.
 MAX_CONSECUTIVE_GONE = 25
 # Vehicles with nothing to sell (no catalogue, or written without parts): the newest model year often has
@@ -62,9 +64,6 @@ MAX_CONSECUTIVE_GONE = 25
 MAX_CONSECUTIVE_EMPTY = 10
 MAX_SITE_CHECKS = 10  # per run; past that the run stops as transient (75) instead of checking again
 REFERENCE_VEHICLES = 3  # a site check passes if any of these (different models) still reads normally
-# On every vehicle page, also one with nothing to sell (it lists accessories only; GM 2027 Enclave, Audi
-# 2026 Q5, checked 2026-12-10). A page without it isn't an empty vehicle; it's a page we can't read.
-CATEGORY_SIDEBAR = "div.oem-sidebar-categories"
 # A vehicle survives a few dead category links (MAX_DEAD_CATEGORY_SHARE of its categories); more than
 # that and the crawl would store a car with a hole in it, so the vehicle fails instead.
 MAX_DEAD_CATEGORY_SHARE = 0.1
@@ -238,42 +237,13 @@ def _path(url: str) -> str:
     return urlparse(url or "").path.rstrip("/")
 
 
-def _is_model_page(final: str, wanted: str) -> bool:
-    """final (a path) is the model page of the vehicle page wanted: where the site sends a vehicle it no
-    longer lists. Volvo answers with the year's model page (/v-2023-volvo-xc40 for
-    /v-2023-volvo-xc40--b4-…), Mazda with the model's year picker (/v-mazda-mx-30-ev for
-    /v-2024-mazda-mx-30-ev--base--electric, 2026-12-10)."""
-    model = wanted.split("--", 1)[0]
-    if not final or model == wanted:
-        return False
-    return final in (model, re.sub(r"^/v-\d{4}-", "/v-", model))
-
-
-def _on_site(url: str, base_url: str) -> str:
-    """url on base_url's host. Queue rows seeded from the 2024 scrape can keep a site's old domain, and
-    discovery rewrites only the vehicles it lists: Mazda's moved from www.mazdapartsdirect.com (Cloudflare
-    never clears it from the VPN) to www.mazdapartdirect.com on 2026-10-16, and its first old-domain
-    vehicle stopped every run at a challenge page from 2026-12-01. Both are RevolutionParts stores with
-    the same /v-… slugs; a vehicle the new store lacks ends as VehicleGone."""
-    u, b = urlparse(url or ""), urlparse(base_url)
-    if not u.netloc or u.netloc == b.netloc:
-        return url
-    return u._replace(scheme=b.scheme, netloc=b.netloc).geturl()
-
-
-def _no_categories(page: str, wanted: str) -> Exception:
-    """What a vehicle page without categories means (wanted: the path asked for). The site answers a
-    trim/engine slug it no longer has with the model's "Trims & Engines" picker at the same URL, its
-    canonical link naming the model page (Subaru 2023 Solterra, Infiniti 2022 Q50: recorded as no
-    catalogue until 2026-12-10): gone. A real vehicle with nothing to sell keeps the category sidebar, with
-    accessories only, and has no canonical link: no catalogue. Neither: a page we can't read."""
-    soup = BeautifulSoup(page, "html.parser")
-    canonical = soup.select_one('link[rel="canonical"]')
-    if canonical is not None and _is_model_page(_path(canonical.get("href")), wanted):
-        return VehicleGone(f"shows its model's trims page ({canonical.get('href')})")
-    if soup.select_one(CATEGORY_SIDEBAR) is not None:
+def _no_categories(page: str) -> Exception:
+    """What a parts page without OEM categories means. A vehicle with nothing to sell keeps the category
+    sidebar, with accessory or aftermarket categories only: no catalogue. Without the sidebar it isn't an
+    empty vehicle; it's a page we can't read."""
+    if storefront.has_category_sidebar(page):
         return NoCatalog()
-    return UnrecognisedPage("vehicle page has no category list (markup changed?)")
+    return UnrecognisedPage("the vehicle's parts page has no category list (markup changed?)")
 
 
 _DEFAULT = object()  # get_page: the run's cache age limit
@@ -300,24 +270,30 @@ class SiteMoved(Exception):
     config and targets need updating, so the run stops as broken (65) instead of misreading pages."""
 
 
-class VehicleMoved(Exception):
-    """The vehicle's URL leads to another vehicle page on the site (slugs changed: Mercedes' renamed trims
-    redirect to the new trim's page): recorded as gone (q.mark_gone) like VehicleGone, never 'no
-    catalogue'. A redirect off the vehicle pages altogether is RedirectedAway."""
-
-
 class RedirectedAway(Exception):
-    """The vehicle's URL led off the vehicle pages (homepage, a login or region page): more likely a site
+    """The vehicle's parts page led somewhere else (homepage, a login or region page): more likely a site
     hiccup than a vehicle the site dropped, so the vehicle fails and is retried with backoff instead of
     being recorded as gone, which is final."""
 
 
-class VehicleGone(VehicleMoved):
-    """The vehicle's page no longer exists: it redirects to its own model page (_is_model_page), or the
-    site answers 'Page Not Found'. The site renamed the trim/engine slug and discovery queued the new URL (Volvo 2023:
-    …--2-0l-l4-mild-hybrid-ev-gas-mhev became …--2-0l-l4-electric-gas). Failed like any move, but counted
-    on its own streak (MAX_CONSECUTIVE_GONE): five stale ones in a row ended every Volvo run within
-    minutes, Nov-Dec 2026."""
+class VehicleGone(Exception):
+    """The site's vehicle picker no longer offers this trim and engine for the model year: the site
+    renamed the slug and discovery queued the new one (Volvo 2023: …--2-0l-l4-mild-hybrid-ev-gas-mhev
+    became …--2-0l-l4-electric-gas). Recorded as gone (q.mark_gone), never 'no catalogue', and counted on
+    its own streak (MAX_CONSECUTIVE_GONE): five stale ones in a row ended every Volvo run within minutes,
+    Nov-Dec 2026."""
+
+
+class SelectionFailed(Exception):
+    """The picker lists the vehicle but the site would not select it. The vehicle fails and is retried;
+    nothing is read for it, since pages read without the selection list the whole model's parts."""
+
+
+class WrongVehicle(Exception):
+    """A page's tile doesn't name the vehicle being crawled: the session lost the selection (a new
+    browser context, an expired session) or the page came from a cache holding another session's copy. Its
+    parts are another vehicle's or the whole model's, so it is never parsed or cached; the vehicle is
+    selected again and the page read once more before the vehicle fails."""
 
 
 class PageNotFound(PageRetrievalError):
@@ -326,14 +302,15 @@ class PageNotFound(PageRetrievalError):
 
 
 class UnrecognisedPage(Exception):
-    """A page that should hold the catalogue doesn't look like one: the vehicle page has no category list
-    at all, or none of its category pages could be read. Markup drift, not an empty vehicle: the vehicle
-    fails (and counts toward a site check), and is never recorded as having nothing to sell."""
+    """A page that should hold the catalogue doesn't look like one: the parts page has no category list
+    at all, none of its category pages could be read, or a page carries no CSRF token. Markup drift, not
+    an empty vehicle: the vehicle fails (and counts toward a site check), and is never recorded as having
+    nothing to sell."""
 
 
 class FailureStreaks:
-    """What the run has met since its last vehicle written with parts, by kind: "failed", "gone" (page
-    gone or leading elsewhere) and "empty" (no catalogue, or written without parts). A streak reaching its
+    """What the run has met since its last vehicle written with parts, by kind: "failed", "gone" (no
+    longer listed by the site) and "empty" (no catalogue, or written without parts). A streak reaching its
     limit is either a batch of bad rows or a changed site, and the run checks the site to tell which; if
     the site is fine, that streak starts over with twice the limit."""
 
@@ -363,26 +340,29 @@ class FailureStreaks:
     def describe(self, kind: str) -> str:
         return f"{len(self.ids[kind])} {self.WHAT[kind]} in a row; last: {self.last.get(kind)}"
 
-    def final_rows(self) -> list[int]:
-        """Rows recorded gone or empty since the last vehicle with parts (those are never claimed again):
-        what a changed site may have misread, put back when the run stops on a failed site check."""
-        return self.ids["gone"] + self.ids["empty"]
+    def open_kinds(self) -> list[str]:
+        """The kinds met since the last vehicle with parts: what the run has not yet seen the site explain."""
+        return [kind for kind, ids in self.ids.items() if ids]
+
+    def rows(self) -> list[int]:
+        """Every row recorded since the last vehicle with parts: what a changed site may have misread, put
+        back when the run stops on a failed site check. Gone and empty rows are otherwise never claimed
+        again; failed ones would sit out their backoff, and the next run, finding nothing due, would
+        report a success it never earned (Mercedes, 2026-12-28: "recovered" a day after "site changed")."""
+        return self.ids["failed"] + self.ids["gone"] + self.ids["empty"]
 
 
 class NoCatalog(Exception):
-    """The vehicle's page is real but lists no categories."""
+    """The site has the vehicle and no OEM parts for it: its parts page lists no part categories, or leads
+    to the aftermarket categories (`…/categories?brandType=aftermarket`). That is a model year the
+    catalogue hasn't reached yet (GM's 2027s) or another brand on a multi-make picker (Mopar lists 78
+    makes, the Toyota dealer 18; found 2026-10-13); the page doesn't say which."""
 
 
 class DeadlineReached(Exception):
     """SCRAPE_DEADLINE passed mid-vehicle. One vehicle can take over an hour (BMW: ~1,000 part pages at
     ~4.5 s), and checking only between vehicles let a run overrun into the Job's hard kill (2026-10-13).
     The vehicle is released, not failed: its pages are in webcache, so the next run re-reads them fast."""
-
-
-class NotOem(NoCatalog):
-    """The site sells only aftermarket parts for this vehicle (it redirects to `?brandType=aftermarket`):
-    another brand on a multi-make picker (Mopar lists 78 makes, the Toyota dealer 18; found 2026-10-13).
-    Recorded like no catalogue, never as a failure."""
 
 
 @dataclass
@@ -462,7 +442,6 @@ class UpdaterV2:
         self._browser = None
         self._context: "BrowserContext | None" = None
         self._reconnects = 0
-        self.last_final_url = ""
         self._page: "Page | None" = None
         self._page_navigations = 0
         self._page_crashes = 0
@@ -645,21 +624,26 @@ class UpdaterV2:
     def _content(self) -> str:
         return self._read(lambda: self._page.content())
 
-    def get_page(self, url: str, max_age=_DEFAULT, live: bool = False) -> str:
+    def get_page(self, url: str, max_age=_DEFAULT, live: bool = False, key: Optional[str] = None,
+                 accept=None) -> str:
         """Rendered HTML for url, from webcache when fresh and valid; maintenance/challenge pages raise
         SiteUnavailableError and are never cached. max_age (seconds, None = any age) overrides the run's
-        limit; live skips the cache read (the page is still stored)."""
+        limit; live skips the cache read (the page is still stored).
+
+        key: the webcache key, where the URL alone doesn't identify the content (_vehicle_page).
+        accept(content, final_url): None, or the exception that says what is wrong with the page. A cached
+        copy it rejects is dropped and the page read live; a live page it rejects is raised, not cached."""
+        key = key or url
         # The cache is an optimisation: a webcache error is a miss / a skipped store, never a failed
         # vehicle (a dropped connection lost a 100-category crawl in the first live run, 2026-10-11).
         cached = None
         if not live:
             try:
-                cached = self.web_cache.get(url, max_age=self.max_cache_age_s if max_age is _DEFAULT else max_age)
+                cached = self.web_cache.get(key, max_age=self.max_cache_age_s if max_age is _DEFAULT else max_age)
             except Exception as ex:  # noqa: BLE001
                 print(f"webcache get failed ({type(ex).__name__}), fetching live: {url}")
         if cached:
-            if self.parser.check_cached_page(cached["content"]):
-                self.last_final_url = url
+            if self.parser.check_cached_page(cached["content"]) and not (accept and accept(cached["content"], url)):
                 return cached["content"]
             try:
                 self.web_cache.delete(cached["content_hash"])
@@ -668,11 +652,10 @@ class UpdaterV2:
 
         for attempt in (1, 2):
             resp = self._navigate_retrying(url)
-            self.last_final_url = self._page.url
             if resp is not None and resp.status == 404:
                 raise PageNotFound(f"404: {url}")
             content = self._content()
-            self.last_final_url = self._page.url  # a script redirect may have moved it since goto
+            final = self._page.url  # after reading: a script redirect may have moved it since goto
             try:
                 ok = self.parser.check_page(content)
                 break
@@ -683,11 +666,124 @@ class UpdaterV2:
                 self._open_session()
         if not ok:
             raise PageNotFound(f"page not found: {url}")
+        problem = accept(content, final) if accept else None
+        if problem is not None:
+            raise problem
         try:
-            self.web_cache.store(url, content, client_name=f"parts-direct-{self.config_name}")
+            self.web_cache.store(key, content, client_name=f"parts-direct-{self.config_name}")
         except Exception as ex:  # noqa: BLE001
             print(f"webcache store failed ({type(ex).__name__}), continuing: {url}")
         return content
+
+    def _csrf_token(self) -> str:
+        """The CSRF token of the page the tab is on, which the site's AJAX endpoints require; from the
+        homepage when the tab isn't on a page of the site that carries one."""
+        site = urlparse(self.base_url).netloc
+        for go_home in (False, True):
+            if go_home:
+                self._navigate_retrying(self.base_url)
+            if urlparse(self._page.url).netloc == site:
+                token = self._read(lambda: self._page.evaluate(storefront.CSRF_JS))
+                if token:
+                    return token
+        raise UnrecognisedPage("no CSRF token on the homepage (markup changed?)")
+
+    def _select(self, t: Target) -> str:
+        """Make t the session's selected vehicle, as the site's own picker does, and return what its pages
+        then show in their tile (storefront.selected). Every page of a vehicle is read under its
+        selection: without one the same URLs list the whole model's parts.
+
+        Raises VehicleGone when the site's picker no longer offers the trim and engine, SelectionFailed
+        when it does but the site would not select them."""
+        site = urlparse(self.base_url).netloc
+        form = storefront.select_form(t.year, t.make, t.model, t.trim, t.engine)
+        token_renewed = False
+        waits = list(FETCH_RETRY_WAITS_S)
+        while True:
+            token = self._csrf_token()
+            with self.request_auth.acquire(site) as permit:
+                answer = self._read(lambda: self._page.evaluate(
+                    storefront.SELECT_JS, [storefront.SELECT_PATH, form, token]))
+                permit.set_status(answer["status"])
+            status, body = answer["status"], answer["body"]
+            if is_hard_block(status, body):
+                raise Browser403Error(f"vehicle selection blocked by Cloudflare ({status})")
+            if status == 429:
+                raise Browser429Error("vehicle selection answered 429")
+            if status in (401, 403, 419) and not token_renewed:
+                # The token or the session behind it lapsed (Laravel answers 419): take a new one.
+                token_renewed = True
+                self._navigate_retrying(self.base_url)
+                continue
+            if (status == 0 or status >= 500) and waits:  # a flaky request, like a flaky page
+                wait = waits.pop(0)
+                print(f"  vehicle selection answered {status}; retrying in {wait}s", flush=True)
+                time.sleep(wait)
+                continue
+            break
+        shown = storefront.selected(body, t.year, t.make, t.model, t.trim, t.engine) if status == 200 else None
+        if shown:
+            return shown
+        said = " ".join(body[:120].split())
+        if status != 200:
+            raise SelectionFailed(f"selecting the vehicle answered HTTP {status}: {said!r}")
+        if not self._listed(t, token):
+            raise VehicleGone("the site's vehicle picker no longer lists this trim and engine")
+        raise SelectionFailed(f"the picker lists the vehicle but selecting it answered {said!r}")
+
+    def _listed(self, t: Target, token: str) -> bool:
+        """Does the site's picker still offer t's engine under its trim? What tells a vehicle the site
+        dropped or renamed (final: recorded gone) from one it failed to select (retried)."""
+        picker = RecentTreeBuilder(self.base_url, 1, self.request_auth, csrf_token=token)
+        engines = picker._fetch_options(
+            picker._build_params(Steps.ENGINE, str(t.year), t.make, t.model, t.trim), page=self._page)
+        if not isinstance(engines, list):
+            raise SelectionFailed(f"the vehicle picker answered {str(engines)[:120]!r}")
+        return any(isinstance(e, dict) and e.get("url") == t.engine for e in engines)
+
+    def _vehicle_page(self, t: Target, shown: str, url: str, max_age=_DEFAULT, live: bool = False,
+                      parts_page: bool = False) -> str:
+        """A page of the selected vehicle t (its parts page or one of its category pages), which `shown`
+        says its tile must name. Cached under a key that carries the trim and engine, since the URL is the
+        model's; returned, and cached, only if it is the page asked for and names t. One that names
+        another vehicle or none gets the vehicle selected again and one more live read.
+
+        Raises PageNotFound for a category link that leads elsewhere, RedirectedAway for the parts page
+        doing so (except to the aftermarket categories: _categories), WrongVehicle if the tile is still
+        wrong after selecting again."""
+        wanted = _path(url)
+
+        def problem(content: str, final: str) -> Optional[Exception]:
+            if _path(final) != wanted:
+                if not parts_page:
+                    return PageNotFound(f"category link leads to {final}")
+                if "brandtype=aftermarket" not in urlparse(final).query.lower():
+                    return RedirectedAway(f"the vehicle's parts page led to {final}")
+            got = storefront.shown_vehicle(content)
+            if not storefront.same_vehicle(got, shown):
+                return WrongVehicle(f"page shows {got or 'no vehicle'!r}, not {shown!r}: {url}")
+            return None
+
+        key = storefront.page_key(url, t.trim, t.engine)
+        for again in (False, True):
+            try:
+                return self.get_page(storefront.uncached(url) if parts_page else url, max_age=max_age,
+                                     live=live or again, key=key, accept=problem)
+            except WrongVehicle as ex:
+                if again:
+                    raise
+                print(f"  {ex}; selecting the vehicle again", flush=True)
+                self._select(t)
+
+    def _categories(self, t: Target, shown: str, max_age=_DEFAULT, live: bool = False) -> list[dict]:
+        """The selected vehicle's part categories, from its parts page. Raises NoCatalog when the site has
+        no OEM parts for it, UnrecognisedPage when the page has no category list at all."""
+        page = self._vehicle_page(t, shown, storefront.parts_url(self.base_url, t.year, t.make, t.model),
+                                  max_age=max_age, live=live, parts_page=True)
+        categories = self.parser.parse_cached_page(page, PageType.CATEGORIES)
+        if not categories:
+            raise _no_categories(page)
+        return categories
 
     def _navigate_retrying(self, url: str):
         """_navigate, retrying a timeout/5xx after FETCH_RETRY_WAITS_S pauses. A page that still fails is
@@ -809,34 +905,17 @@ class UpdaterV2:
         def img(url: str, name: str, alt, keep: bool = True):
             record_image(images, self.images, url, name, alt, keep)
 
-        on_site = _on_site(t.page_url, self.base_url)
-        if on_site != t.page_url:
-            print(f"  queued on another domain; using {on_site}", flush=True)
-            t.page_url = on_site  # the car row is written with the URL actually scraped
+        shown = self._select(t)
+        t.page_url = storefront.model_url(self.base_url, t.year, t.make, t.model)  # recorded on the car row
         age = self._page_age(t)
-        try:
-            page = self.get_page(t.page_url, max_age=age)
-        except PageNotFound as ex:
-            raise VehicleGone(str(ex)) from ex
-        # Before the moved check: the aftermarket redirect also changes the path (…/categories?brandType=…).
-        if "brandtype=aftermarket" in urlparse(self.last_final_url).query.lower():
-            raise NotOem()
-        final, wanted = _path(self.last_final_url), _path(t.page_url)
-        if final != wanted:
-            if _is_model_page(final, wanted):
-                raise VehicleGone(f"redirected to its model page {self.last_final_url}")
-            if not final.startswith("/v-"):
-                raise RedirectedAway(f"redirected off the vehicle pages to {self.last_final_url}")
-            raise VehicleMoved(f"redirected to {self.last_final_url}")
-        categories = self.parser.parse_cached_page(page, PageType.CATEGORIES)
-        if not categories:
-            raise _no_categories(page, wanted)  # no catalogue, gone, or a page we can't read
+        categories = self._categories(t, shown, max_age=age)
 
         diagrams, part_urls, dead, unreadable = [], {}, [], 0
         for cat in categories:
             self._check_deadline()
             try:
-                src = self.get_page(cat["url"], max_age=age)  # any other failed category page fails the vehicle
+                # any other failed category page fails the vehicle
+                src = self._vehicle_page(t, shown, cat["url"], max_age=age)
             except PageNotFound:
                 # The site links categories that don't exist: 2026 Silverado 1500 trims list dead
                 # electrical--fuse-relay (next to the working electrical--fuse-and-relay),
@@ -889,7 +968,7 @@ class UpdaterV2:
         return ScrapedVehicle(diagrams=diagrams, part_numbers=list(part_urls), parts=parts, images=images)
 
     def _page_age(self, t: Target):
-        """Cache age for a vehicle's own pages (vehicle and category pages). The newest model years fill in
+        """Cache age for a vehicle's own pages (parts page and category pages). The newest model years fill in
         on the site over months (user, 2026-12-10), so for them a page older than the recheck interval is
         read again; any other page is used from the cache however old. Part pages always are."""
         first, days = getattr(self, "recent_from_year", None), getattr(self, "recheck_days", None)
@@ -927,7 +1006,7 @@ class UpdaterV2:
                     return None
                 return RunStopped(unchecked, "site check: no vehicle known to have parts to check against")
             for ref in refs:  # one renamed reference must not read as a changed site
-                problems.append(self._reference_problem(_on_site(ref, self.base_url)))
+                problems.append(self._reference_problem(ref))
                 if problems[-1] is None:
                     break
         except (SiteUnavailableError, InternetDownError, vpn.VpnUnavailable) as ex:
@@ -946,28 +1025,30 @@ class UpdaterV2:
         print("  site reads normally: the trouble is in these rows; carrying on", flush=True)
         return None
 
-    def _reference_problem(self, url: str) -> Optional[str]:
-        """What is wrong with a vehicle known to have parts, read live; None if it still reads as one: its
-        page lists categories, and one of its first category pages lists parts."""
+    def _reference_problem(self, t: Target) -> Optional[str]:
+        """What is wrong with a vehicle known to have parts, read live; None if it still reads as one: the
+        site selects it, its parts page lists categories, and one of its first category pages lists parts."""
+        name = f"{t.year} {t.make} {t.model} {t.trim} {t.engine}"
         try:
-            page = self.get_page(url, live=True)
-        except PageRetrievalError as ex:
-            return f"a vehicle known to have parts can't be read ({ex})"
-        if _path(self.last_final_url) != _path(url):
-            return f"a vehicle known to have parts ({url}) leads to {self.last_final_url}"
-        categories = self.parser.parse_cached_page(page, PageType.CATEGORIES)
-        if not categories:
-            return f"a vehicle known to have parts shows no categories (markup changed?): {url}"
+            shown = self._select(t)
+            categories = self._categories(t, shown, live=True)
+        except VehicleGone:
+            return f"a vehicle known to have parts is no longer listed by the site's picker: {name}"
+        except NoCatalog:
+            return f"a vehicle known to have parts shows no part categories: {name}"
+        except (SelectionFailed, WrongVehicle, RedirectedAway, UnrecognisedPage, PageRetrievalError) as ex:
+            return f"a vehicle known to have parts can't be read ({name}): {type(ex).__name__}: {ex}"
         for cat in categories[:3]:
             try:
-                src = self.get_page(cat["url"], live=True)
-            except PageRetrievalError:
+                src = self._vehicle_page(t, shown, cat["url"], live=True)
+            except (PageRetrievalError, WrongVehicle):
                 continue
-            _diag, plist = self.parser.parse_cached_page(
-                src, PageType.DIAGRAMS, {"base_car_url": url, "category_page_url": cat["url"]})
+            _diag, plist = self.parser.parse_cached_page(src, PageType.DIAGRAMS, {
+                "base_car_url": storefront.model_url(self.base_url, t.year, t.make, t.model),
+                "category_page_url": cat["url"]})
             if plist:
                 return None
-        return f"no parts on the first category pages of a vehicle known to have parts (markup changed?): {url}"
+        return f"no parts on the first category pages of a vehicle known to have parts (markup changed?): {name}"
 
     # ── the run ────────────────────────────────────────────────────────────────────────────────
 
@@ -1112,6 +1193,8 @@ class UpdaterV2:
                     continue
                 pause = random.uniform(*self.spacing_s)
                 time.sleep(pause)
+            if self.stats.stop_reason != "deadline":  # at the deadline there is no time left for it
+                self._check_before_reporting(conn, mfr_id, streaks)
             # Let queued images finish (within the deadline) and record them.
             print(f"draining {self.images.pending()} queued images", flush=True)
             self.images.drain(conn, mfr_id, self.deadline)
@@ -1173,16 +1256,15 @@ class UpdaterV2:
             self.stats.stop_reason = "deadline"
             print("  deadline reached mid-vehicle: released, it goes again next run", flush=True)
             return "deadline"
-        except NoCatalog as ex:
+        except NoCatalog:
             conn.rollback()
             with conn.cursor() as cur:
                 q.mark_no_catalog(cur, t.id)
             conn.commit()
             self.stats.no_catalog += 1
-            what = "not sold by this site (aftermarket only)" if isinstance(ex, NotOem) else "no catalogue"
-            kind, what = "empty", f"vehicle {t.id}: {what}"
-            print(f"  {what.split(': ', 1)[1]}")
-        except VehicleMoved as ex:  # and VehicleGone: the URL no longer serves this vehicle
+            kind, what = "empty", f"vehicle {t.id}: no catalogue"
+            print("  no catalogue")
+        except VehicleGone as ex:
             conn.rollback()
             with conn.cursor() as cur:
                 q.mark_gone(cur, t.id, f"{type(ex).__name__}: {ex}")
@@ -1202,7 +1284,7 @@ class UpdaterV2:
             stop = self._site_check(conn, mfr_id, t.id, 75 if isinstance(ex, SiteUnavailableError) else 65)
             if stop is not None:
                 self._hand_back(conn, t)
-                self._reopen(conn, streaks.final_rows())
+                self._reopen(conn, streaks.rows())
                 raise RunStopped(stop.exit_code, f"{_site_error(ex)}; {stop.reason}") from ex
             kind, what = "failed", self._fail(conn, t, ex)
         except Exception as ex:  # noqa: BLE001 — one vehicle's failure is recorded, run goes on
@@ -1217,19 +1299,32 @@ class UpdaterV2:
             # site's newest years can all be empty, so that streak carries on once the homepage reads.
             stop = self._site_check(conn, mfr_id, t.id, None if kind == "empty" else 65)
             if stop is not None:
-                self._reopen(conn, streaks.final_rows())
+                self._reopen(conn, streaks.rows())
                 raise RunStopped(stop.exit_code, f"{streaks.describe(kind)}; {stop.reason}")
             streaks.passed(kind)
         return "next"
 
     def _reopen(self, conn, target_ids: list[int]) -> None:
-        """Gone and empty rows are final: undo what a changed site may have made of them."""
+        """Undo what a site that failed its check may have made of these rows (FailureStreaks.rows)."""
         if not target_ids:
             return
         with conn.cursor() as cur:
             q.reopen(cur, target_ids)
         conn.commit()
-        print(f"  put {len(target_ids)} vehicle(s) recorded gone or empty back in the queue", flush=True)
+        print(f"  put {len(target_ids)} vehicle(s) recorded failed, gone or empty back in the queue", flush=True)
+
+    def _check_before_reporting(self, conn, mfr_id: int, streaks: FailureStreaks) -> None:
+        """The queue ran out (or the vehicle limit was reached) with vehicles failed, gone or empty since
+        the last one written with parts, too few to have triggered a site check. Nothing in such a run
+        shows that the site still reads, so check before it is reported as a success: Volvo's run of
+        2026-12-28 ended "Succeeded, 0 items" with both of its vehicles failing on a changed site."""
+        kinds = streaks.open_kinds()
+        if not kinds or self._site_checks >= MAX_SITE_CHECKS:
+            return
+        stop = self._site_check(conn, mfr_id, 0, None)
+        if stop is not None:
+            self._reopen(conn, streaks.rows())
+            raise RunStopped(stop.exit_code, f"{'; '.join(streaks.describe(k) for k in kinds)}; {stop.reason}")
 
     def _hand_back(self, conn, t: Target) -> None:
         conn.rollback()

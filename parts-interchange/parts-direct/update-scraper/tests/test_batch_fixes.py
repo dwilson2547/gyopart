@@ -1,5 +1,5 @@
-"""Page reads during a script redirect, aftermarket-only vehicles, and discovery's make filter and
-per-vehicle skip (no browser, no network, no database)."""
+"""Page reads during a script redirect, and discovery's make filter and per-vehicle skip (no browser, no
+network, no database)."""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -11,8 +11,8 @@ from playwright.sync_api import Error as PlaywrightError
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import discovery  # noqa: E402
 import scraper_v2  # noqa: E402
-from scraper_v2 import CONTENT_ATTEMPTS, NotOem, RunStats, UpdaterV2  # noqa: E402
-from writer import Target  # noqa: E402
+from fake_site import fake_site, parts_page, target  # noqa: E402
+from scraper_v2 import CONTENT_ATTEMPTS, RunStats, UpdaterV2  # noqa: E402
 
 NAVIGATING = "Page.content: Unable to retrieve content because the page is navigating and changing the content."
 
@@ -21,7 +21,7 @@ class NavigatingPage:
     def __init__(self, busy_reads):
         self.busy_reads = busy_reads
         self.waits = 0
-        self.url = "https://example.test/v-2026-x/categories"
+        self.url = "https://example.test/v/2026/x/y/auto-parts"
 
     def content(self):
         if self.busy_reads:
@@ -36,7 +36,7 @@ class NavigatingPage:
 def bare_updater(page=None, base_url="https://example.test"):
     u = object.__new__(UpdaterV2)  # skip __init__: it needs real service URLs
     u._page = page
-    u.base_url = base_url  # crawl() moves queue URLs onto this host
+    u.base_url = base_url
     return u
 
 
@@ -74,21 +74,6 @@ def test_content_does_not_retry_other_errors():
     with pytest.raises(PlaywrightError):
         bare_updater(page)._content()
     assert page.waits == 0
-
-
-def test_aftermarket_redirect_is_not_oem_not_a_failure():
-    u = bare_updater(base_url="https://www.moparpartsproonline.com")
-    url = "https://www.moparpartsproonline.com/v-2027-buick-envision--avenir--2-0l-l4-gas"
-
-    def get_page(_url, **_kw):
-        u.last_final_url = url + "/categories?brandType=aftermarket"
-        return "<html></html>"
-    u.get_page = get_page
-    # Queue URLs have no /categories; the redirect adds it (2026-10-14: this was read as VehicleMoved).
-    t = Target(1, 1, "2027", "buick", "envision", "avenir", "2-0l-l4-gas", url)
-    with pytest.raises(NotOem):
-        u.crawl(t)
-    assert issubclass(NotOem, scraper_v2.NoCatalog)  # the run loop records it as no catalogue
 
 
 MOPAR = [{"ui": "Buick", "url": "buick"}, {"ui": "Dodge", "url": "dodge", "primary_make": "1"},
@@ -180,9 +165,6 @@ class FakeBuilder:
         if len(args) == 3:
             return [{"ui": "Empower+", "url": "empower-plus"}, {"ui": "SV", "url": "sv"}]
         return [{"ui": "1.6L", "url": "1-6l"}]
-
-    def _build_car_url(self, *parts):
-        return "https://example.test/v-" + "-".join(map(str, parts))
 
 
 class FakePage:
@@ -373,30 +355,29 @@ def test_crawl_stops_mid_vehicle_at_the_deadline():
     from datetime import datetime, timedelta, timezone
     from scraper_v2 import DeadlineReached, PageType
 
-    u = bare_updater()
-    url = "https://example.test/v-2026-bmw-x5--base--3-0l-l6-gas"
-    u.deadline = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
-    fetched = []
-
-    def get_page(page_url, **_kw):
-        fetched.append(page_url)
-        u.last_final_url = page_url
-        if len(fetched) == 2:  # the vehicle has started; the clock runs out
-            u.deadline = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
-        return "<html></html>"
+    base = "https://example.test"
+    t = target(make="bmw", model="x5", trim="base", engine="3-0l-l6-gas")
+    model = base + "/v/2026/bmw/x5"
 
     class Parser:
         def parse_cached_page(self, _html, page_type, _vars=None):
             if page_type == PageType.CATEGORIES:
-                return [{"url": url + "/c1"}, {"url": url + "/c2"}]
+                return [{"url": model + "/c1"}, {"url": model + "/c2"}]
             return {"diagrams": []}, {}
 
+    u = fake_site(base, {}, Parser(), deadline=True)
+    u.deadline = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
+    read = u.get_page
+
+    def get_page(url, **kw):
+        if len(u.calls) == 1:  # the vehicle has started; the clock runs out
+            u.deadline = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+        return read(url, **kw)
+
     u.get_page = get_page
-    u.parser = Parser()
-    t = Target(1, 1, "2026", "bmw", "x5", "base", "3-0l-l6-gas", url)
     with pytest.raises(DeadlineReached):
         u.crawl(t)
-    assert fetched == [url, url + "/c1"]  # stopped before the second category
+    assert [url for url, _kw in u.calls] == [parts_page(base, t), model + "/c1"]  # stopped before the second category
 
 
 def test_no_deadline_never_stops():

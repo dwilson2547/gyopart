@@ -17,6 +17,9 @@ off part-way is listed again from its start.
 The picker's AJAX endpoints answer 403 until the session has made one top-level navigation to the
 makes endpoint (found 2026-10-11), so the pass starts there, then returns to the homepage for the CSRF
 token the picker requires.
+
+A vehicle is its year, make, model, trim and engine as the picker names them: that is all the crawl needs
+to select it (storefront.py). The URL queued with it is its model year's page, shared by its trims.
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ import psycopg2
 from recent_tree_builder import RecentTreeBuilder
 from utils.Constants import Steps
 
+import storefront
 import work_queue as q
 
 DISCOVERY_INTERVAL_DAYS = 90
@@ -172,8 +176,7 @@ class Discovery:
             self.u._navigate(builder.ALL_MAKES_URL)
             makes = oem_makes(config, json.loads(self.u._read(lambda: self.u._page.inner_text("body"))))
             self.u._navigate(base)
-            builder.csrf_token = self.u._read(lambda: self.u._page.evaluate(
-                "() => document.querySelector('meta[name=\"csrf-token\"]')?.content || null"))
+            builder.csrf_token = self.u._read(lambda: self.u._page.evaluate(storefront.CSRF_JS))
 
         page = self.u._page
         for year in todo:
@@ -193,10 +196,9 @@ class Discovery:
                         engines = builder._fetch_options(
                             builder._build_params(Steps.ENGINE, str(year), make["url"], model["url"], trim["url"]),
                             page=page) or []
+                        url = storefront.model_url(base, year, make["url"], model["url"])
                         with self.conn.cursor() as cur:
                             for engine in engines:
-                                url = builder._build_car_url(year, make["url"], model["url"], trim["url"],
-                                                             engine["url"])
                                 # One vehicle whose lookups can't be created must not end the pass: a
                                 # trim name already stored under another slug ("Empower+", uq_trim_name)
                                 # stopped every Nissan discovery at 2026 (2026-10-13). A name or slug over
@@ -209,7 +211,8 @@ class Discovery:
                                 except (psycopg2.IntegrityError, psycopg2.DataError) as ex:
                                     cur.execute("ROLLBACK TO SAVEPOINT vehicle")
                                     self.skipped += 1
-                                    print(f"discovery: skipped {url}: {str(ex).splitlines()[-1].strip()}", flush=True)
+                                    print(f"discovery: skipped {year} {make['url']} {model['url']} {trim['url']} "
+                                          f"{engine['url']}: {str(ex).splitlines()[-1].strip()}", flush=True)
                                     continue
                                 cur.execute("RELEASE SAVEPOINT vehicle")
                                 self.found += 1

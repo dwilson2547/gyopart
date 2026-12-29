@@ -195,7 +195,11 @@ def test_reference_vehicles_are_the_latest_with_parts_one_per_model(cur):
     add(cur, "new", "done", last=now - timedelta(days=2), car_id=car(cur, parts=2), url="https://x/new-2016",
         year="2016")  # same model: only its latest counts
     add(cur, "other", "done", mfr=2, last=now, car_id=car(cur, parts=2), url="https://x/other-mfr")
-    assert q.reference_vehicles(cur, 1, exclude_id=0) == ["https://x/new", "https://x/old"]
-    assert q.reference_vehicles(cur, 1, exclude_id=latest) == ["https://x/new-2016", "https://x/old"]
-    assert q.reference_vehicles(cur, 1, exclude_id=0, limit=1) == ["https://x/new"]
-    assert q.reference_vehicles(cur, 3, exclude_id=0) == []
+    def refs(mfr=1, **kw):  # what the site check needs to select each: the vehicle, not a URL
+        return [(t.year, t.make, t.model, t.trim, t.engine) for t in q.reference_vehicles(cur, mfr, **kw)]
+    new, new_2016, old = [(y, "jeep", m, "base", "v6") for y, m in (("2015", "new"), ("2016", "new"), ("2015", "old"))]
+    assert refs(exclude_id=0) == [new, old]
+    assert refs(exclude_id=latest) == [new_2016, old]
+    assert refs(exclude_id=0, limit=1) == [new]
+    assert refs(mfr=3, exclude_id=0) == []
+    assert q.reference_vehicles(cur, 1, exclude_id=0)[0].id == latest
