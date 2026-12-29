@@ -194,6 +194,12 @@ car_id = …`, then the scrape's parts), and the new crawl reads under new cache
 above is used again. Part rows first created from those pages stay; they are real parts of the make, only
 linked to a car they may not fit until the re-scrape.
 
+**Vehicles marked gone around the changeover are gone** (checked 2026-12-29). The old code called a vehicle
+gone when its URL led to the model page, which is what the new storefront does to every old URL, and a gone
+row is never claimed again. 35 prod rows were marked gone from 2026-12-17 on (Mopar 16, Nissan 12, Jaguar 3,
+Toyota 3, BMW 1). Asked one by one, each site's picker lists none of the 35 today; the same request lists
+three vehicles known to exist (Toyota, Mopar, Jaguar). Nothing to repair there.
+
 **How the ten were found.** A first pass classified the last two category pages of each of the 308
 vehicles and flagged nine. Because old and new pages alternated for hours on a site, a second pass then
 classified every category page stored from 2026-12-18 12:00 UTC for the 53 unflagged vehicles finished
