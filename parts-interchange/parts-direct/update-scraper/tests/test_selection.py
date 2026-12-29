@@ -7,6 +7,7 @@ import os
 from datetime import datetime
 
 import pytest
+from bs4 import BeautifulSoup
 from fake_site import GM
 from playwright.sync_api import Error as PlaywrightError
 
@@ -15,7 +16,7 @@ import storefront
 from scraper_v2 import (
     DeadlineReached, PageCrashed, SelectionFailed, UnrecognisedPage, UpdaterV2, VehicleGone, WrongVehicle,
 )
-from utils.CachedParser import CachedParser
+from utils.CachedParser import CachedParser, without_ad_annotations
 from utils.Exceptions import Browser403Error, Browser429Error, SiteUnavailableError
 from writer import Target
 
@@ -52,6 +53,41 @@ def selected(body, t=SLE):
 ])
 def test_the_vehicle_a_page_shows(page, shown):
     assert storefront.shown_vehicle(fixture(page)) == shown
+
+
+# What Google's ad script adds to a rendered page, as captured in the heading of a Ford page on 2026-12-29
+# (styles and icon paths cut short). In the tile it made the page read "2024 Ford Maverick Ford Parts
+# Online XL 2.5L L4 - Electric/Gas" (prod Ford run of that day; that page was rejected, so not stored).
+ICON = '<svg viewBox="0 -960 960 960" width="18px"><path d="M168-144q-29.7 0-50.85-21.15Z"></path></svg>'
+CHIP = ('<div class="google-anno-skip google-anno-sc" tabindex="0" role="link" aria-label="Ford Parts Online" '
+        f'data-google-vignette="false"><span><span>{ICON}</span><span>Ford</span></span><span>Parts Online</span></div>')
+
+
+def ad_link(word):
+    return ('<a href="#" class="google-anno" data-google-vignette="false" style="zoom: initial !important;">'
+            f'{ICON}&nbsp;<span class="google-anno-t">{word}</span></a>')
+
+
+def tile(name, detail):
+    return ('<div class="selected-vehicle-info"><div><p class="selected-vehicle-name">' + name + '</p> '
+            '<p class="selected-vehicle-detail">' + detail + '</p></div></div>')
+
+
+@pytest.mark.parametrize("name,detail,shown", [
+    (f"2024 {ad_link('Ford')} Maverick {CHIP}", "XL 2.5L L4 - Electric/Gas", "2024 Ford Maverick XL 2.5L L4 - Electric/Gas"),
+    ("2024 Ford Maverick", f"XL 2.5L L4 - Electric/Gas {CHIP}", "2024 Ford Maverick XL 2.5L L4 - Electric/Gas"),
+    (f"2024 Ford F-{ad_link('150')} Lightning", f"{ad_link('Pro')} Electric", "2024 Ford F-150 Lightning Pro Electric"),
+])
+def test_what_the_ad_script_adds_to_a_page_is_not_part_of_the_vehicle(name, detail, shown):
+    assert storefront.shown_vehicle(tile(name, detail)) == shown
+
+
+def test_a_page_reads_as_the_site_wrote_it_under_the_ad_scripts_additions():
+    panel = ('<div class="google-anno-sa google-anno-skip"><span class="google-anno-sa-qtx google-anno-skip">'
+             'Ford Parts Online</span><span class="google-anno-sa-glow"></span></div>')
+    page = BeautifulSoup(f'<table><tr><td class="reference-code-col">1{CHIP}</td>'
+                         f'<td>{ad_link("Brake")} Pad Set{panel}</td></tr></table>', "html.parser")
+    assert [cell.text for cell in without_ad_annotations(page).find_all("td")] == ["1", "Brake Pad Set"]
 
 
 def test_the_select_answer_says_what_the_vehicles_pages_will_show():

@@ -14,7 +14,12 @@ import json
 import time
 from typing import Optional
 
+from bootstrap import ensure_singlethreaded_src_path
 from bs4 import BeautifulSoup, SoupStrainer
+
+ensure_singlethreaded_src_path()
+
+from utils.CachedParser import without_ad_annotations  # noqa: E402
 
 MAKES_PATH = "/ajax/vehicle-picker/makes/all"
 SELECT_PATH = "/ajax/vehicle-picker/select"
@@ -156,7 +161,7 @@ def shown_vehicle(html: str) -> str:
     """The vehicle a page's "My Garage" tile names: the one its categories and parts are for. With no
     vehicle selected the tile names only the model year ("2026 GMC Sierra 1500"), and the page lists the
     whole model's parts; "" for a page without the tile."""
-    soup = BeautifulSoup(html, "html.parser", parse_only=_TILE)
+    soup = without_ad_annotations(BeautifulSoup(html, "html.parser", parse_only=_TILE))
     name = soup.find(class_=TILE_NAME)
     detail = soup.find(class_=TILE_DETAIL)
     return _text(name.get_text(" ") if name else "", detail.get_text(" ") if detail else "")
